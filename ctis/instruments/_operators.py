@@ -453,6 +453,7 @@ def _snr_squared(
     gain: np.ndarray,
     gain_variance: np.ndarray,
     variance_read: np.ndarray,
+    where: np.ndarray,
     result: np.ndarray,
 ) -> None:
     """
@@ -465,6 +466,7 @@ def _snr_squared(
     that pixel of the scene gives the pixel of the sensor when the rest of
     the scene is dark, and the square of that signal over the variance of
     its noise is what the pixel of the sensor adds to the ratio.
+    A pixel of the sensor which the instrument does not model adds nothing.
 
     This is one pass over the entries of the matrix, with the channels
     shared between the threads, and every sum accumulated in double
@@ -492,6 +494,8 @@ def _snr_squared(
         brings to a pixel, for each channel and each line.
     variance_read
         The variance of the read noise, for each channel and each pixel.
+    where
+        Whether the instrument models each pixel, for each channel.
     result
         An array with an axis for the channels, one for the lines, one for
         the pixels of the scene and one for the frames, which is added to.
@@ -510,6 +514,9 @@ def _snr_squared(
 
         for line in range(num_line):
             for n in range(num_pixel):
+                if not where[c, n]:
+                    continue
+
                 row = (c * num_line + line) * num_pixel + n
 
                 num_met = 0
@@ -569,6 +576,13 @@ class Operators:
     of the forward model keeps what each line brings to a pixel apart, so
     that each line can have a gain and a variance-to-mean ratio of its own,
     which are applied as the lines are summed into the images.
+
+    If the instrument does not model every pixel of its sensor, see
+    :attr:`where`, the images of the others are zero, with no noise, and the
+    backprojection takes nothing from them, as the matrices would give if
+    their entries for those pixels were removed.
+    The matrices keep those entries, so that the pixels can change without
+    assembling them again.
 
     The matrices, the factors around them and the arrays they act on are all
     in one precision, :attr:`dtype`.
@@ -677,6 +691,17 @@ class Operators:
     by one for the frames.
     """
 
+    where: None | np.ndarray = None
+    """
+    The pixels of the sensor which the instrument models, as booleans which
+    are true for each of them, or :obj:`None` for every pixel: an array with
+    the axes of the images, each of length one if it does not vary along it.
+
+    The images of every other pixel are zero, and so is the variance of
+    their noise, and :meth:`backproject` takes nothing from them, whatever
+    they hold.
+    """
+
     unit_energy: ClassVar[u.UnitBase] = u.erg / u.photon
     """The unit of :attr:`energy`."""
 
@@ -698,7 +723,16 @@ class Operators:
     """
 
     _variance_read: np.ndarray = dataclasses.field(init=False, repr=False)
-    """:attr:`variance_read` for each channel and each pixel."""
+    """
+    :attr:`variance_read` for each channel and each pixel, which is zero in
+    every pixel that the instrument does not model.
+    """
+
+    _where: np.ndarray = dataclasses.field(init=False, repr=False)
+    """
+    :attr:`where` for each channel and each pixel, which is true for every
+    pixel if :attr:`where` is :obj:`None`.
+    """
 
     def __post_init__(self) -> None:
 
@@ -730,13 +764,33 @@ class Operators:
         self._gain = np.ascontiguousarray(gain, dtype=np.float64)
         self._gain_variance = np.ascontiguousarray(gain * vmr, dtype=np.float64)
 
-        variance_read = np.broadcast_to(
-            self.variance_read,
-            tuple(self.shape_images.values()),
-        )
-        variance_read = np.ascontiguousarray(variance_read, dtype=np.float64)
+        dims_images = tuple(self.shape_images.values())
 
-        self._variance_read = variance_read.reshape(self.num_channel, -1)
+        variance_read = np.broadcast_to(self.variance_read, dims_images)
+        variance_read = np.ascontiguousarray(variance_read, dtype=np.float64)
+        variance_read = variance_read.reshape(self.num_channel, -1)
+
+        where = True if self.where is None else self.where
+        where = np.broadcast_to(where, dims_images)
+        where = np.ascontiguousarray(where, dtype=bool)
+        where = where.reshape(self.num_channel, -1)
+
+        # a pixel which the instrument does not model has no noise either
+        if self.where is not None:
+            variance_read = np.where(where, variance_read, 0.0)
+
+        self._variance_read = variance_read
+        self._where = where
+
+    @property
+    def where_pixel(self) -> np.ndarray:
+        """
+        Whether the instrument models each pixel, for each channel: an array
+        of booleans with an axis for the channels and one for the pixels,
+        which is true for every pixel if :attr:`where` is :obj:`None`, as the
+        compiled code takes it.
+        """
+        return self._where
 
     @property
     def shape_images(self) -> dict[str, int]:
@@ -823,7 +877,8 @@ class Operators:
     ) -> np.ndarray:
         """
         What :attr:`forward` brings to every pixel from each spectral line,
-        summed over wavelength, for the scene of each frame.
+        summed over wavelength, for the scene of each frame, which is zero in
+        every pixel that the instrument does not model.
 
         The result is a new array with an axis for the channels, one for the
         lines, one for the pixels and one for the frames, which the caller is
@@ -843,7 +898,14 @@ class Operators:
 
         result = self._apply(self.forward, leaving)
 
-        return result.reshape(self.num_channel, self.num_line, -1, scene.shape[~0])
+        result = result.reshape(self.num_channel, self.num_line, -1, scene.shape[~0])
+
+        # whatever the scene, not a number included
+        if self.where is not None:
+            where = self._where[:, np.newaxis, :, np.newaxis]
+            np.copyto(result, 0, where=~where)
+
+        return result
 
     def photons(
         self,
@@ -853,7 +915,8 @@ class Operators:
         """
         The photons expected in every pixel of the images of the scene of
         each frame, from each spectral line, summed over wavelength, without
-        noise.
+        noise, which are zero in every pixel that the instrument does not
+        model.
 
         The photons of a line are summed over wavelength before those of a
         pixel are kept from being negative, so that the forward model is
@@ -896,6 +959,8 @@ class Operators:
         The signal of a pixel is summed over wavelength, and over the
         spectral lines of the scene, before it is kept from being negative,
         and so is the variance of its shot noise.
+        Both are zero in every pixel which the instrument does not model,
+        see :attr:`where`.
 
         Parameters
         ----------
@@ -933,7 +998,8 @@ class Operators:
         It is that of the images which the pixel would give if the rest of
         the scene were dark: the square of the signal of every pixel of the
         sensor over the variance of its noise, summed over the pixels of
-        every channel which the light of that pixel of the scene lands on.
+        every channel which the light of that pixel of the scene lands on,
+        and which the instrument models.
 
         The result is a new array with the axis of the lines, if the scene
         has several, the two spatial axes of a scene and an axis for the
@@ -963,6 +1029,7 @@ class Operators:
             gain=self._gain,
             gain_variance=self._gain_variance,
             variance_read=self._variance_read,
+            where=self._where,
             result=result,
         )
 
@@ -992,6 +1059,9 @@ class Operators:
         The ratio of two backprojections, which is all that an algorithm such
         as MART needs, is the same either way.
 
+        The pixels which the instrument does not model are taken to hold
+        nothing, whatever they hold, not a number included.
+
         Parameters
         ----------
         images
@@ -1008,6 +1078,10 @@ class Operators:
         shape = shape + (1,) * (len(shape_input) - num_axis_channel - 2)
         shape = shape + shape_input[~1:]
         images = images.reshape(shape + (num_frame,))
+
+        # a new array, so that the images of the caller are left as they are
+        if self.where is not None:
+            images = np.where(self._where.reshape(shape + (1,)), images, 0)
 
         # the same images for every line
         if shape != shape_input:

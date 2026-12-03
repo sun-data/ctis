@@ -78,6 +78,10 @@ class AbstractIterativeInverter(
         """
         Evaluate the correlation between the predicted images and the residual.
 
+        The pixels which the instrument does not model, see
+        :attr:`~ctis.instruments.AbstractInstrument.where_sensor`, are left
+        out, whatever the images hold there.
+
         Parameters
         ----------
         images_observed
@@ -85,10 +89,13 @@ class AbstractIterativeInverter(
         images_predicted
             The images predicted by the inversion.
         """
+        where = self.instrument.where_sensor
+
         return ctis.inverters.merit.correlation_residual(
             observed=images_observed,
             expected=images_predicted,
             axis=self.instrument.axis_sensor_xy,
+            where=True if where is None else where,
         )
 
 

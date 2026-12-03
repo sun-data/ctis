@@ -22,6 +22,7 @@ def merit(
     observed: np.ndarray,
     predicted: np.ndarray,
     variance: np.ndarray,
+    where: np.ndarray,
     chi_squared: np.ndarray,
     correlation: np.ndarray,
 ) -> None:
@@ -48,6 +49,11 @@ def merit(
         The variance of the noise in the predicted images.
         A pixel where it is zero, such as one outside the field of view, is
         left out of the mean :math:`\chi^2`.
+    where
+        Whether the instrument models each pixel, an array with an axis for
+        the channels and one for the pixels.
+        A pixel which it does not model is left out of both quantities,
+        whatever the images hold there.
     chi_squared
         An array with an axis for the frames and one for the channels, which
         is overwritten with the mean :math:`\chi^2`.
@@ -60,9 +66,13 @@ def merit(
     for c in numba.prange(num_channel):
         total = np.zeros(num_frame)
         count = np.zeros(num_frame, dtype=np.int64)
+        num_modeled = 0
         mean_predicted = np.zeros(num_frame)
         mean_residual = np.zeros(num_frame)
         for p in range(num_pixel):
+            if not where[c, p]:
+                continue
+            num_modeled += 1
             for f in range(num_frame):
                 expected = np.float64(predicted[c, p, f])
                 residual = np.float64(observed[c, p, f]) - expected
@@ -72,14 +82,19 @@ def merit(
                     count[f] += 1
                 mean_predicted[f] += expected
                 mean_residual[f] += residual
-        for f in range(num_frame):
-            mean_predicted[f] /= num_pixel
-            mean_residual[f] /= num_pixel
+
+        # a channel which models no pixel has no correlation either, below
+        if num_modeled > 0:
+            for f in range(num_frame):
+                mean_predicted[f] /= num_modeled
+                mean_residual[f] /= num_modeled
 
         covariance = np.zeros(num_frame)
         variance_predicted = np.zeros(num_frame)
         variance_residual = np.zeros(num_frame)
         for p in range(num_pixel):
+            if not where[c, p]:
+                continue
             for f in range(num_frame):
                 expected = np.float64(predicted[c, p, f])
                 residual = np.float64(observed[c, p, f]) - expected

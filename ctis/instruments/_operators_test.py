@@ -591,17 +591,19 @@ def test__combine(combine: Callable) -> None:
     )
 
 
+@pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize(
     argnames="snr_squared",
     argvalues=[_operators._snr_squared, _operators._snr_squared.py_func],
     ids=["compiled", "python"],
 )
-def test__snr_squared(snr_squared: Callable) -> None:
+def test__snr_squared(snr_squared: Callable, masked: bool) -> None:
     """
     The kernel sums each row of the matrix over the voxels of one pixel of
     the scene, which gives what that pixel alone brings to a pixel of the
     sensor, and adds the square of its signal over the variance of its noise
-    to the result, unless it brings nothing or the pixel has no noise.
+    to the result, unless it brings nothing, the pixel has no noise, or the
+    instrument does not model the pixel.
     """
     rng = np.random.default_rng(0)
     num_channel, num_line, num_pixel = 2, 2, 5
@@ -626,6 +628,13 @@ def test__snr_squared(snr_squared: Callable) -> None:
     variance_read = rng.uniform(0, 1, size=(num_channel, num_pixel))
     variance_read[0, :2] = 0
 
+    # the pixels which the instrument models, all but a few with light and
+    # noise, if any are left out
+    where = np.ones((num_channel, num_pixel), dtype=bool)
+    if masked:
+        where[1, 1:3] = False
+        where[0, 4] = False
+
     result = np.full((num_channel, num_line, num_xy, num_frame), 0.5)
 
     snr_squared(
@@ -636,6 +645,7 @@ def test__snr_squared(snr_squared: Callable) -> None:
         gain,
         gain_variance,
         variance_read,
+        where,
         result,
     )
 
@@ -647,7 +657,8 @@ def test__snr_squared(snr_squared: Callable) -> None:
     signal = gain[..., np.newaxis, np.newaxis, np.newaxis] * alone
     variance = gain_variance[..., np.newaxis, np.newaxis, np.newaxis] * alone
     variance = variance + variance_read[:, np.newaxis, :, np.newaxis, np.newaxis]
-    measured = (alone > 0) & (variance > 0)
+    modeled = where[:, np.newaxis, :, np.newaxis, np.newaxis]
+    measured = (alone > 0) & (variance > 0) & modeled
 
     with np.errstate(divide="ignore", invalid="ignore"):
         expected = np.where(measured, np.square(signal) / variance, 0)
@@ -655,4 +666,6 @@ def test__snr_squared(snr_squared: Callable) -> None:
 
     assert np.any(alone < 0)
     assert np.any((alone > 0) & (variance == 0))
+    if masked:
+        assert np.any((alone > 0) & (variance > 0) & ~modeled)
     assert np.allclose(result, expected, rtol=1e-13, atol=0)

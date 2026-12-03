@@ -24,7 +24,7 @@ __all__ = [
 class MartInverter(
     AbstractIterativeInverter,
 ):
-    """
+    r"""
     An inversion routine based on the multiplicative algebraic reconstruction
     technique (MART) :cite:t:`Gordon1970`.
 
@@ -40,6 +40,12 @@ class MartInverter(
     A subclass of this inverter which replaces :meth:`mean_chi_squared` or
     :meth:`correlation_residual` runs on the methods of the instrument too,
     since the iteration on the matrices computes the merit itself.
+
+    The pixels which the instrument does not model, see
+    :attr:`~ctis.instruments.AbstractInstrument.where_sensor`, have no part
+    in the inversion, whatever the images hold there: the backprojection
+    takes nothing from them, and both the mean :math:`\chi^2` and the
+    correlation of the residual leave them out.
 
     The images can have axes beyond those of the channels and the sensor,
     which are those of independent frames, sets of images of the same
@@ -637,6 +643,7 @@ class MartInverter(
                 observed=observed,
                 predicted=predicted,
                 variance=variance.reshape(num_channel, -1, active.size),
+                where=operators.where_pixel,
                 chi_squared=chi2_i,
                 correlation=correlation_residual_i,
             )
