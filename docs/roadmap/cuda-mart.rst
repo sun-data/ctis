@@ -1,7 +1,7 @@
 CPU and CUDA MART Roadmap
 =========================
 
-*As of 2026-11-27.*
+*As of 2026-12-03.*
 
 Every numerical piece of a fast MART now exists,
 and ``regridding.Regridder`` joins most of them:
@@ -14,6 +14,8 @@ the model of an optical system and its sensor,
 with the spectral lines of a scene kept apart,
 on matrices assembled one wavelength at a time,
 so that the weights of the whole scene are never held at once.
+An instrument can also leave pixels of its sensor out of its model, and so out of the fit,
+as tempest left out the shadow of the storage mask on each sensor of ESIS.
 All seven spectral lines of ESIS now fit on the host at production:
 their matrices are built in 7.4 to 7.9 minutes, with a peak of 58 GB.
 What remains is the same loop on a GPU and, for the ESIS Level-4 product,
@@ -105,6 +107,15 @@ Where things stand
         built with ``regridding.RegridderBuilder``,
         one wavelength of one spectral line at a time,
         which fits all seven lines of ESIS at production on the host
+    * - Pixels left out of the model, ``where_sensor``
+      - `ctis #56 <https://github.com/sun-data/ctis/pull/56>`__
+      - Unreleased
+      - The pixels of its sensor which an instrument models,
+        for :class:`~ctis.instruments.IdealInstrument`
+        and :class:`~ctis.instruments.OptikaInstrument`:
+        elsewhere the images are zero, the backprojection takes nothing,
+        and MART leaves the pixels out of its merit,
+        on the matrices and on the reference path alike
     * - ``torch`` ``Regridder``
       - ctis ``feature/parametric-inverter``, ``feature/elastic-net-inverter``
       - Unmerged
@@ -495,6 +506,35 @@ which every gate compares against.
   The sensor supplies both of its transposes, as the ``Regridder`` does:
   the exact one for gradient inverters and the scaled one for MART.
   An optical PSF of ESIS, if one is added, goes the same way.
+- **Pixels left out of the fit, around the matrices.**
+  The mask over the storage region of each sensor of ESIS is slightly misaligned,
+  and shades a strip of active columns at the short-wavelength edge of the sensor:
+  about 8 to 22 of them, depending on the channel.
+  The optical model knows nothing of the strip and predicts He I 584 Å there,
+  so MART darkens the scene to match columns which were never lit.
+  Tempest measured the strip from the images,
+  and removed every weight which touches one of its pixels,
+  or a pixel within 4 of the edge of a sensor,
+  from the forward weights and from their transpose.
+  In ctis an instrument names the pixels of its sensor which it models instead,
+  with ``where_sensor``:
+  a named array of booleans along the axes of the sensor
+  and, if it differs between channels, those of the channels.
+  The mask is applied around the matrices, not in them:
+  the images and their variance are set to zero in the pixels it leaves out
+  after the forward product,
+  and so are the images before the backprojection.
+  That takes the same terms out of every sum as removing the weights of those pixels would,
+  but leaves the weights and their assembly as they are,
+  so the streamed build of M6 needs no hook for it,
+  and not a number in those pixels does no harm.
+  A pixel left out has no variance,
+  so MART leaves it out of :math:`\langle \chi^2 \rangle`,
+  and out of the correlation of its residual.
+  A mask which leaves out every pixel of a channel is refused,
+  since MART would have nothing there to fit.
+  Which pixels to leave out is the business of esis, as the tied lines are,
+  so neither ctis nor regridding learns of the shadow.
 - **Spectral lines on their own axis, at ESIS scale.**
   The noise of the sensor and, from optika 4.0, its diffusion kernel
   depend on wavelength, but the forward product sums over it.
@@ -584,7 +624,10 @@ keeps the lines on their own axis,
 and its gate is one that ctis can run by itself.
 The comparison of frame 15 with tempest moves to M8,
 since it needs the tied model of ESIS, which only M8 builds.
-M8 is a port of the tempest scripts.
+M8 is a port of the tempest scripts,
+and with the tied model it brings the pixels which tempest left out of the fit,
+the shadow of the storage mask on each sensor and a border of 4 pixels,
+which esis measures and gives its instrument as ``where_sensor``.
 It no longer waits for esis #70,
 which holds the untied model on a base that esis #91 superseded,
 while the distributed product used the tied one.
@@ -890,7 +933,7 @@ Frame 15 on the host
 
 From 2026-11-24 to 2026-11-26, frame 15 of the flight was inverted on the host at production,
 with throwaway scripts outside the repositories.
-The model followed tempest as far as ctis can today:
+The model followed tempest as far as ctis could then:
 the seven spectral lines of its five windows, each on its own instead of tied,
 at ±210 km/s in 24 velocity bins and 0.75″ cells,
 on the flight model of esis #91;
@@ -899,7 +942,8 @@ outside which the first guess is zero, and so the solution too;
 as the first guess, a Gaussian profile at rest in every line, scaled to the images;
 the median of the pixels outside the footprint of the support subtracted from each channel;
 and MART with an exponent of 1 and a threshold of 1e-2.
-No pixels were left out, since ctis cannot leave any out yet.
+No pixels were left out:
+ctis could not leave any out until ``where_sensor``, which came later.
 The same matrices then made synthetic frames with known Doppler shifts,
 whose model is exact and whose noise is that of the sensor.
 
@@ -1178,7 +1222,7 @@ their correlation, and the rms of their difference.
 So M8 keeps the thermal widths of the first guess of tempest and its stopping rule,
 normalizes each channel of each frame,
 cuts its support to the field stop of its model,
-leaves out the pixels tempest left out,
+leaves out the pixels tempest left out, with ``where_sensor``,
 and reads Doppler shifts as centroids.
 How much of a Doppler shift MART recovers, and the light which the model lacks,
 are open; see `Risks and open questions`_.
@@ -1274,6 +1318,12 @@ The rest are questions to settle before the milestone that needs them.
   and M8 ports the tempest scripts of the same teammate.
   M3 needs that teammate's review,
   and the ownership of M8 needs agreeing before it starts.
+- **Which pixels to leave out (M8).**
+  ctis can leave pixels out of the fit, with ``where_sensor``,
+  but which ones is for esis to measure.
+  The widths of the shadow of the storage mask on each sensor
+  were measured from the Level-1 images in July,
+  and should be measured again, since those images have been reduced differently since.
 - **How tied lines are weighted (M6, M8).**
   The weights of a tied line fold into the columns of its window with a fixed ratio,
   which ctis can express by moving and scaling the entries of a block
