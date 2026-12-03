@@ -2085,21 +2085,22 @@ def _where_sensor(
     out a band of columns across the middle of the first channel, which its
     images are bright in, and a border of two pixels around every sensor.
     """
+    axis_x, _ = a.axis_sensor_xy
     axes = (*a._axis_channel, *a.axis_sensor_xy)
-    values = na.value(images.outputs).ndarray_aligned(axes)
+    values = na.value(images.outputs)
 
-    result = np.ones(values.shape, dtype=bool)
-    num_x = values.shape[len(a._axis_channel)]
-    first = (0,) * len(a._axis_channel)
-    result[first][num_x // 3 : num_x // 2] = False
-    result[..., :2, :] = False
-    result[..., -2:, :] = False
-    result[..., :, :2] = False
-    result[..., :, -2:] = False
+    result = na.ScalarArray.ones({ax: values.shape[ax] for ax in axes}, dtype=bool)
+    num_x = values.shape[axis_x]
+    first = {ax: 0 for ax in a._axis_channel}
+    band = first | {axis_x: slice(num_x // 3, num_x // 2)}
+    result[band] = False
+    for ax in a.axis_sensor_xy:
+        result[{ax: slice(None, 2)}] = False
+        result[{ax: slice(-2, None)}] = False
 
-    assert np.any(values[first][num_x // 3 : num_x // 2] > 0)
+    assert np.any(values[band] > 0)
 
-    return na.ScalarArray(result, axes=axes)
+    return result
 
 
 @pytest.mark.parametrize("kind", ["ideal", "optika"])
@@ -2183,8 +2184,8 @@ def test__call__where_sensor_every_pixel() -> None:
     them or not, is inverted on its matrices to the same solution, with the
     same merit, bit for bit.
     """
-    where = _where_sensor(instrument, images)
-    where = na.ScalarArray(np.ones_like(where.ndarray), axes=where.axes)
+    shape = _where_sensor(instrument, images).shape
+    where = na.ScalarArray.ones(shape, dtype=bool)
 
     a = ctis.inverters.MartInverter(instrument=instrument, threshold_convergence=1e-2)
     b = dataclasses.replace(
@@ -2207,3 +2208,20 @@ def test__call__where_sensor_every_pixel() -> None:
         result.solutions.outputs.ndarray,
         expected.solutions.outputs.ndarray,
     )
+
+
+def test__call__where_sensor_channel() -> None:
+    """
+    An instrument which leaves out every pixel of a channel is refused,
+    since an inversion would have nothing to fit there, and could never
+    converge.
+    """
+    where = _where_sensor(instrument, images)
+    where[{ax: 0 for ax in instrument._axis_channel}] = False
+
+    a = ctis.inverters.MartInverter(
+        instrument=dataclasses.replace(instrument, where_sensor=where),
+    )
+
+    with pytest.raises(ValueError, match="every pixel of the channel at"):
+        a(images)

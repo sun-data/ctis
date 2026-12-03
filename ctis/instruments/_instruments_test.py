@@ -72,17 +72,16 @@ def _where_sensor(
     image = a.image(_scene(a).outputs, noise=False).outputs
     axes = (*a._axis_channel, *a.axis_sensor_xy)
 
-    lit = na.value(image).ndarray_aligned(axes) > 0
+    lit = na.value(image) > 0
 
-    result = np.ones(lit.shape, dtype=bool)
-    first = (0,) * len(a._axis_channel)
+    result = na.ScalarArray.ones({ax: image.shape[ax] for ax in axes}, dtype=bool)
+    first = {ax: 0 for ax in a._axis_channel}
     result[first] = ~lit[first]
-    result[..., 0, :] = False
-    result[..., ~0, :] = False
-    result[..., :, 0] = False
-    result[..., :, ~0] = False
+    for ax in a.axis_sensor_xy:
+        result[{ax: 0}] = False
+        result[{ax: ~0}] = False
 
-    return na.ScalarArray(result, axes=axes)
+    return result
 
 
 def _coordinates_kind(
@@ -1031,11 +1030,9 @@ class AbstractTestAbstractInstrument(
         scene = _scene_frames(a, shape_frames=dict())
         image = a.image(scene, noise=False, uncertainty=True).outputs
 
-        for every in (np.ones_like(where.ndarray), np.True_):
-            b = dataclasses.replace(
-                a,
-                where_sensor=na.ScalarArray(every, axes=where.axes[: np.ndim(every)]),
-            )
+        named = na.ScalarArray.ones(where.shape, dtype=bool)
+        for every in (named, na.ScalarArray(np.True_)):
+            b = dataclasses.replace(a, where_sensor=every)
             result = b.image(scene, noise=False, uncertainty=True).outputs
 
             assert np.all(result.nominal == image.nominal)
@@ -1052,10 +1049,10 @@ class AbstractTestAbstractInstrument(
     ) -> None:
         """
         The pixels which an instrument models are refused if they are not
-        given as booleans, if they have an axis other than those of the
-        channels and of the sensor, or if they have another number of
-        elements than the images along one of those, by every method which
-        takes them.
+        given as a named array of booleans, if they have an axis other than
+        those of the channels and of the sensor, if they have another number
+        of elements than the images along one of those, or if they leave out
+        every pixel of a channel, by every method which takes them.
         """
         where = _where_sensor(a)
         axis_x, _ = a.axis_sensor_xy
@@ -1063,10 +1060,17 @@ class AbstractTestAbstractInstrument(
         image = a.image(scene, noise=False).outputs
         wavelength = na.ScalarArray(np.array([True, False]), axes=a.axis_wavelength)
 
+        # every pixel of the first channel left out
+        dead = where.copy()
+        dead[{ax: 0 for ax in a._axis_channel}] = False
+
         cases = [
             (TypeError, "should be an array of booleans", where * 1.0),
+            (TypeError, "whose axes have no names", where.ndarray),
             (ValueError, "which is not one of the axes", where & wavelength),
             (ValueError, "elements along", where[{axis_x: slice(1, None)}]),
+            (ValueError, "every pixel of the channel at", dead),
+            (ValueError, "every pixel of every channel", na.ScalarArray(np.False_)),
         ]
         for error, message, invalid in cases:
             b = dataclasses.replace(a, where_sensor=invalid)
@@ -1245,8 +1249,9 @@ class AbstractTestAbstractLinearInstrument(
         its sensor give images which are zero there, with no noise, and take
         nothing from those pixels, whatever they hold, around the matrices
         of the instrument which models every pixel.
-        Assigning the pixels computes the factors around the matrices again,
-        and keeps the matrices.
+        Assigning the pixels keeps the matrices and the factors around them,
+        and the operators keep a copy of the pixels, which does not change if
+        they are changed in place.
         """
         a = self._with_read_noise(a, 5 * u.electron)
         operators = a._operators()
@@ -1258,12 +1263,20 @@ class AbstractTestAbstractLinearInstrument(
         result = a._operators()
 
         assert result is not operators
-        assert result.forward is operators.forward
-        assert result.backward is operators.backward
+        for field in dataclasses.fields(operators):
+            if field.init and field.name != "where":
+                value = getattr(result, field.name)
+                assert value is getattr(operators, field.name), field.name
         assert np.array_equal(result.where, where.ndarray_aligned(tuple(shape_images)))
         assert np.array_equal(
             result.where_pixel, result.where.reshape(a.num_channel, -1)
         )
+
+        # a copy of their own, and writable, as the compiled code takes the
+        # pixels of operators which model every pixel
+        assert not np.shares_memory(result.where, where.ndarray)
+        assert not np.shares_memory(result.where_pixel, where.ndarray)
+        assert result.where_pixel.flags.writeable
 
         rng = np.random.default_rng(0)
         scene = rng.uniform(1, 2, size=tuple(shape_scene.values()) + (2,))

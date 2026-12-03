@@ -731,7 +731,8 @@ class Operators:
     _where: np.ndarray = dataclasses.field(init=False, repr=False)
     """
     :attr:`where` for each channel and each pixel, which is true for every
-    pixel if :attr:`where` is :obj:`None`.
+    pixel if :attr:`where` is :obj:`None`: a writable copy of its own, as the
+    compiled code takes it.
     """
 
     def __post_init__(self) -> None:
@@ -770,9 +771,10 @@ class Operators:
         variance_read = np.ascontiguousarray(variance_read, dtype=np.float64)
         variance_read = variance_read.reshape(self.num_channel, -1)
 
+        # a copy, which is writable whether it is broadcast or not, so that
+        # the compiled code is compiled for one kind of array of pixels
         where = True if self.where is None else self.where
-        where = np.broadcast_to(where, dims_images)
-        where = np.ascontiguousarray(where, dtype=bool)
+        where = np.array(np.broadcast_to(where, dims_images), dtype=bool, order="C")
         where = where.reshape(self.num_channel, -1)
 
         # a pixel which the instrument does not model has no noise either
