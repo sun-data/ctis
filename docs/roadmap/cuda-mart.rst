@@ -1,7 +1,7 @@
 CPU and CUDA MART Roadmap
 =========================
 
-*As of 2026-11-23.*
+*As of 2026-11-27.*
 
 Every numerical piece of a fast MART now exists,
 and ``regridding.Regridder`` joins most of them:
@@ -24,6 +24,14 @@ which an 80 GB GPU holds and the 24 GB one of the workstation does not,
 but which fits well within the 128 GB of its host,
 so the host is where the product can be made and checked today.
 The charge diffusion of the sensor, applied beside the matrix, follows with optika 4.0.
+
+Frame 15 of the flight has now been inverted on the host at production,
+with the spectral lines of the model of tempest untied, in 11 minutes.
+It showed what M8 must take from tempest besides the tied lines,
+and, on synthetic frames whose O V moves as the quiet Sun seen by SUMER,
+how much of a Doppler shift MART recovers:
+a third to a half of it over 3″, and a fifth to a third over 12″;
+see `Frame 15 on the host`_.
 
 Where things stand
 ------------------
@@ -134,6 +142,12 @@ Where things stand
       - The MART loop of :class:`~ctis.inverters.MartInverter` on raw ``torch``
         tensors, with per-element device weights and with the CSR operator;
         both match the solution of ctis to 2e-14 of its peak
+    * - First look at frame 15 of the flight
+      - Local scripts
+      - Throwaway
+      - The untied model of ESIS inverted on the host at production,
+        on frame 15 and on synthetic frames with known Doppler shifts;
+        see `Frame 15 on the host`_
 
 What we learned
 ---------------
@@ -253,6 +267,17 @@ On the host alone it is 2.1 to 8 times faster than ctis.
   but a scene of one band is then one block:
   the PSF tutorial took 6.8 GB with it,
   against 5.6 GB on the matrices assembled at once and 5.1 GB a wavelength at a time.
+- **A frame of the flight takes 11 minutes on the host.**
+  Frame 15, with the seven lines of the model of tempest untied,
+  on the flight model of esis #91 at 0.75″ and 24 velocity bins in float32,
+  took 11.2 minutes with a peak of 59 GB:
+  68 s to fit the distortion, 10 s to linearize the optics,
+  7.1 minutes for both matrices,
+  and 18 iterations of 4.0 s for each of its two inversions,
+  one of the images as they came and one with each channel rescaled to the model.
+  Over the twelve runs of the first look,
+  building the matrices took 6.6 to 7.7 minutes, and the runs peaked at 59 to 63 GB.
+  See `Frame 15 on the host`_.
 - **Building the weights was the expensive step at production scale.**
   Tempest needed about 1.3 TB of cached CPU weights and 1.2 TB jobs per frame.
   Built on the GPU, the 148M weights of the PSF tutorial and their transpose
@@ -566,6 +591,15 @@ while the distributed product used the tied one.
 M9 is new: the charge diffusion of the sensor, which needs optika 4.0,
 is added once the product of tempest is reproduced without it.
 
+Frame 15, inverted on the host with its lines untied,
+names more of what M8 must bring over from tempest:
+the thermal widths of its first guess,
+a normalization of each channel of each frame,
+and its stopping rule.
+It also names one thing M8 must change:
+the support, which must not reach past the field stop of today's model.
+See `Frame 15 on the host`_.
+
 Validation and benchmarks
 -------------------------
 
@@ -671,8 +705,12 @@ Comparisons with tempest are made at a fixed iteration count.
 Its loop stops on a change of 1e-2 in :math:`\langle \chi^2 \rangle`,
 which rounding can move by an iteration,
 so each frame is compared at the count recorded for it.
-Its loop is also not the default of ctis, in exponent, threshold and first guess,
-so M8 sets all three explicitly.
+Its loop is also not the default of ctis in its threshold and first guess,
+so M8 sets both explicitly;
+its exponent has been that of ctis since ctis #42.
+The first guess matters most,
+since its width sets how strong a ghost the first update of MART leaves;
+see `Frame 15 on the host`_.
 
 Memory at ESIS scale
 --------------------
@@ -847,6 +885,304 @@ On 2026-11-23, with optika 3.9.1 and regridding 3.8.0,
 the host built both matrices of all seven lines in 7.4 to 7.9 minutes,
 both passes and the assembly included.
 
+Frame 15 on the host
+--------------------
+
+From 2026-11-24 to 2026-11-26, frame 15 of the flight was inverted on the host at production,
+with throwaway scripts outside the repositories.
+The model followed tempest as far as ctis can today:
+the seven spectral lines of its five windows, each on its own instead of tied,
+at ±210 km/s in 24 velocity bins and 0.75″ cells,
+on the flight model of esis #91;
+as the support, the octagon of the field stop made 3% larger,
+outside which the first guess is zero, and so the solution too;
+as the first guess, a Gaussian profile at rest in every line, scaled to the images;
+the median of the pixels outside the footprint of the support subtracted from each channel;
+and MART with an exponent of 1 and a threshold of 1e-2.
+No pixels were left out, since ctis cannot leave any out yet.
+The same matrices then made synthetic frames with known Doppler shifts,
+whose model is exact and whose noise is that of the sensor.
+
+What it showed of the model
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **The channels of the flight differ in throughput, as tempest found.**
+  The model gives the four channels about the same throughput,
+  but the images of frame 15, inverted as they came,
+  held 1.232, 0.822, 1.240 and 0.827 times the light which the solution put in them:
+  no one scene can match all four.
+  Rescaled to the model, the channels need factors of 1, 1.50, 0.99 and 1.49 relative to channel 0,
+  close to those tempest recorded for this frame: 1, 1.492, 0.976 and 1.496.
+  The throughput also changes with wavelength, differently in each channel.
+  Against the model, the ratio of O V to He I is 1.053, 0.894, 1.076 and 0.956 in the four channels,
+  close to the gains for each channel and window which the prototypes of tempest fitted,
+  1.058, 0.900, 1.079 and 0.969, and which its production left out.
+  Rescaled, the mean :math:`\chi^2` of the channels fell from 2.30, 1.66, 3.23 and 1.46
+  to 0.36, 0.56, 0.83 and 0.40, after 18 iterations both times.
+- **The scene holds a fifth to two fifths of the radiance of the distributed product.**
+  Summed over its 24 bins and averaged over the support,
+  in the nominal unit of both, photons per Å, s, cm² and deg²,
+  the solution holds 0.20 of the radiance of the FITS files of tempest in He I,
+  0.27 in O III, 0.37 in O IV, 0.40 in Mg X and 0.39 in O V.
+  The export of tempest gives that unit to its solution,
+  and its production left out the gains of each channel and window;
+  the cause was not looked for.
+  Such sums compare only at the same number of bins:
+  6 bins would give a quarter of them.
+- **The support of tempest reaches past the field stop of today's model.**
+  24,470 cells of the support, up to 10 deep along its edge,
+  lie outside the field stop which esis #91 measured.
+  No pixel sees them, so MART never changes them, and they keep the first guess:
+  a Doppler shift of exactly zero,
+  and in O IV and Mg X 610 twice the intensity of the field around them.
+  The distributed product has no such cells.
+- **The images hold light beyond the edges of the field, which the model lacks.**
+  Beyond the red edge of every image of O V the frame holds 8 to 11 electrons a pixel,
+  against about 120 inside the image,
+  and 2.4 to 6.9 above and below it, where the model predicts none:
+  the wing of an image, from a PSF or from scattered light,
+  neither of which this model or that of tempest has.
+  MART can put light beyond the red edge of a line only into redshifted voxels at the edge,
+  so the inversions on the host and of tempest both redden the edges of the field.
+  Weighted by intensity, the band within 8 cells of the edge
+  is +13.8 km/s in the product of tempest,
+  and on the host it grows with the iterations, from +5.1 km/s after one update to +21.1 after 18;
+  three of its eight sectors reach +19 to +29 km/s in both.
+  A synthetic frame with no flows and no wing grew a band of +10 km/s too,
+  so the wing is not the only cause.
+  The first look clipped every image at zero,
+  the real ones after subtracting the pedestal and the synthetic ones after adding their noise,
+  which gives their blank pixels a positive mean;
+  that clip is suspected, and untested.
+- **A smooth mismatch across each image changes no Doppler shift.**
+  The images over those of the solution rise by 6 to 16% across the octagon of O V,
+  toward longer wavelengths, in every channel.
+  A flat field of degree 4 for each channel removes the rise,
+  and lowers the mean :math:`\chi^2` of the channels from 0.35, 0.56, 0.83 and 0.40
+  to 0.28, 0.42, 0.80 and 0.35,
+  but leaves the Doppler shifts of O V as they were:
+  +18.0 km/s along the edge against +17.7,
+  and an rms of 1.66 km/s either way more than 30 cells inside the edge, smoothed over 12″.
+  So the vignetting of the model does not cause the texture of the Doppler shifts,
+  and nor does a misalignment of the channels,
+  which would leave a gradient across the field: the map has none of 0.5 km/s or more.
+- **Pixels left in the fit leave lines in the scene.**
+  With the shadow of the storage mask on each sensor left in the fit,
+  MART darkens the scene along straight lines to match it,
+  which show as red and blue streaks in the Doppler shifts of He I, as lines in O III,
+  and as lines in the residuals of the other channels.
+- **The mean** :math:`\chi^2` **of a channel counts its blank pixels, and the untied lines fit the noise.**
+  ctis and tempest both average over every pixel of a channel,
+  since the read noise leaves none without variance,
+  and 17 to 20% of each sensor gets no light:
+  those pixels average about 0.43 far from the images, where they hold read noise clipped at zero,
+  and 0.87 near them, where the wing is.
+  Both also rescale the images of a channel without rescaling their noise,
+  which scales the :math:`\chi^2` of the channel by about the factor.
+  Over the lit pixels alone and against the noise of the sensor,
+  the rescaled frame gives 1.02, 0.81, 1.87 and 0.65 after 5 updates,
+  where the mean as tempest defines it matches that of its product,
+  and 0.47, 0.44, 1.35 and 0.27 after 18, where MART stops:
+  below 1 in every channel but channel 2.
+  Channel 2 fits worst.
+  Left out of the inversion, it is predicted by the other three with a mean of 3.7,
+  against 1.7 on a synthetic frame with an exact model,
+  and its O V is 7% brighter than they predict.
+
+Doppler shifts
+~~~~~~~~~~~~~~
+
+The Doppler shifts here are those of O V, the brightest line,
+read as the centroid of each spectrum unless said otherwise.
+
+- **The first update of MART puts red below every bright feature and blue above it.**
+  All four channels of ESIS disperse a redshift toward the same side of the scene,
+  +y, at 22.7°, 67.5°, 112.7° and 157.4° from +x,
+  by 0.016″ to 0.039″ along y for each km/s.
+  So the first backprojection, from a first guess at rest,
+  finds the light of a bright feature in the red voxels of the cells below it
+  and in the blue voxels of the cells above it.
+  In frame 15 the product of intensity and Doppler shift then correlates
+  with the gradient of the intensity along y, by 0.92 after one update,
+  and not with the gradient along x.
+  Later updates undo this ghost only in part:
+  where the rule of MART stops, after 18 updates, the correlation is 0.24,
+  and in the product of tempest it is 0.20.
+  Fitted to the two gradients, the product has a coefficient along y
+  of 13.7 there and of 12.8 for tempest.
+  Synthetic frames with no flows and an exact model show the same ghost,
+  correlated by 0.94 after one update and 0.44 after 20, with a coefficient of 11.3,
+  so MART makes it from the geometry of the instrument, with no help from the Sun.
+  Nor is it a misalignment:
+  predicted from the other three, each channel lines up with its image to within 0.1 pixel,
+  and moving the channels by their measured offsets, or by 0.3 pixel across the dispersion,
+  changes nothing.
+  A PSF wider across the dispersion makes the ghost about 30% stronger.
+- **The width of the first guess sets how strong that ghost is.**
+  Tempest starts each line from a Gaussian of its thermal width:
+  20 km/s for He I, 23.0 for O III, 24.4 for O IV, 28.8 for Mg X and 26.1 for O V.
+  The first look began with 70 km/s for every line,
+  which on the frame with no flows left a ghost about four times as strong after 20 updates:
+  a coefficient of 41 against 11,
+  and an rms of 1.28 km/s against 0.43 more than 30 cells inside the edge, smoothed over 12″.
+  On frame 15 it left a correlation of 0.46 where MART stopped, against 0.24,
+  and an rms inside the field of 1.66 km/s against 0.74, where the product of tempest has 1.00.
+- **Stopped at the** :math:`\langle \chi^2 \rangle` **of tempest, MART is still in the ghost.**
+  The rescaled frame reaches the mean :math:`\chi^2` of the product of tempest,
+  1.22 by its definition, after 5 updates,
+  where the ghost still correlates by 0.59.
+  The rule of MART, a fall of less than 1e-2, stops after 18,
+  and tempest, by the same rule, recorded 19 iterations for this frame.
+  So M8 matches the stopping rule of tempest, not its :math:`\langle \chi^2 \rangle`.
+
+Since the first update makes the ghost,
+a run can hold the spectra to the profile of the first guess while MART fits the intensities,
+and free them after.
+Four ways of running MART were compared.
+*One-stage* is MART as it is, for 28 updates.
+*Two-stage* starts with an intensity stage of 8 updates,
+after each of which the spectrum of every line in every cell
+is set back to the profile of the first guess at rest, with the total MART gave it,
+and ends with 20 updates of MART as it is.
+*Three-stage* puts a shift stage of 10 updates between those two,
+after each of which every spectrum is set to the profile of the first guess,
+moved by k times the change MART made to its centroid, within ±200 km/s.
+*Flat* is MART as it is, from a first guess flat in velocity,
+each line's total spread evenly over its 24 bins.
+
+- **An intensity stage removes the ghost, and keeps real flows.**
+  On frame 15, after the 28 updates of two-stage,
+  the correlation is 0.06 and the coefficient 3.1,
+  against 0.24 and 13.7 for MART as it is, where its rule stops it,
+  and the rms inside the field is 0.60 km/s against 0.74.
+  On the frame with no flows, the coefficient is 1.0 against 11.3,
+  and the rms 0.13 km/s against 0.43,
+  so the ghost is much of what MART as it is shows inside the field,
+  and little of what two-stage shows.
+  A bright feature near (50″, -75″), 31 times the median intensity,
+  keeps ±45 km/s in both runs, where the frame with no flows gives it ±8:
+  a real flow, toward the observer and away at once.
+  The red band along the edge is unchanged, at about +20 km/s.
+
+To score the runs against real flows,
+the O V of a synthetic frame was given the spectra of a raster of the quiet Sun by SUMER,
+from 16:07 on 1996-09-16 (``esis.flights.f1.data.synth.scene_sumer()``),
+rebinned to the 24 velocity bins and the 0.75″ cells,
+mirrored to fill the field, and scaled to the O V of frame 15;
+the other lines kept spectra at rest.
+The raster covers 23% of the field.
+Its Doppler shifts have an rms of 5.4 km/s from cell to cell,
+3.2 km/s smoothed over 3″ and 1.8 km/s over 12″.
+Each run is scored over the 133,560 cells of the raster itself,
+in single cells and smoothed by Gaussians of 3″ and 12″,
+weighted by the intensity of each map, over those cells alone:
+by the slope of the recovered shifts against the true ones,
+their correlation, and the rms of their difference.
+
+.. list-table::
+    :header-rows: 1
+    :widths: 28 24 24 24
+
+    * - Run
+      - Single cells
+      - Smoothed over 3″
+      - Smoothed over 12″
+    * - One-stage
+      - 0.48, 0.47, 5.6 km/s
+      - 0.37, 0.48, 3.0 km/s
+      - 0.21, 0.50, 1.65 km/s
+    * - Two-stage
+      - 0.42, 0.59, 4.5 km/s
+      - 0.33, 0.74, 2.4 km/s
+      - 0.20, 0.84, 1.55 km/s
+    * - Three-stage, k = 1
+      - 0.51, 0.54, 5.1 km/s
+      - 0.38, 0.77, 2.3 km/s
+      - 0.24, 0.85, 1.49 km/s
+    * - Three-stage, k = 3
+      - 0.59, 0.47, 6.4 km/s
+      - 0.45, 0.76, 2.3 km/s
+      - 0.30, 0.83, 1.44 km/s
+    * - Three-stage, k = 5
+      - 0.62, 0.43, 7.5 km/s
+      - 0.49, 0.75, 2.3 km/s
+      - 0.34, 0.80, 1.42 km/s
+    * - Three-stage, k = 10
+      - 0.64, 0.22, 15.1 km/s
+      - 0.51, 0.38, 4.4 km/s
+      - 0.45, 0.57, 1.64 km/s
+
+- **The larger the flow, the less of it MART recovers.**
+  Split into bands of scale by differences of Gaussians,
+  three-stage at k = 5 recovers 0.65 to 0.77 of the shifts up to 6″,
+  0.43 of those between 6″ and 12″, 0.22 between 12″ and 24″, 0.12 between 24″ and 48″,
+  and none above,
+  and two-stage recovers 0.47 to 0.56 between 0.75″ and 6″, then 0.24, 0.08, 0.03 and none.
+  So the small features, the red patches of the network and the pairs of red and blue,
+  are recovered in place,
+  but the broad blue regions of the raster, tens of arcseconds across, are missing from every map.
+  The mean over the field is not recovered at all.
+  Every run errs by about +0.9 km/s on average over single cells,
+  where the truth has a mean of -0.88 km/s,
+  nearly all of it in dim cells: weighted by intensity, its mean is -0.03 km/s.
+- **Two-stage is the cleanest, and a shift stage scales its flows up.**
+  Two-stage has the smallest errors in single cells,
+  and none of the streaks along x of one-stage,
+  nor its bands of blue and red along the top and bottom of the raster,
+  but its shifts are pale: an rms of 1.41 km/s over 3″, where the truth has 3.20.
+  In every band of scale up to 12″,
+  three-stage at k = 1 correlates with the truth as two-stage does,
+  0.81 against 0.80 between 1.5″ and 3″, for one,
+  but with a larger slope in every band, 0.65 against 0.56 there:
+  the shift stage scales the recovered flows up without changing their pattern.
+  A larger k scales them further, to 0.74 there at k = 5,
+  at the cost of noise in single cells,
+  and k = 10 diverges:
+  at the end of its shift stage the mean :math:`\chi^2` is 3.17,
+  and 40,820 cells are beyond 50 km/s.
+- **The centroid reads a Doppler shift best.**
+  Read at the median of each spectrum, at its centroid within 52.5 km/s of the median,
+  or at its peak, every run recovers less than at the centroid:
+  for two-stage, over every cell of the field, single cells correlate with the truth
+  by 0.49, 0.51 and 0.26 those ways, against 0.58 at the centroid.
+  A shift stage which follows the medians or the peaks of the spectra recovers less too.
+  The recovered spectra are lopsided, with the far flank on the side of the flow,
+  and their cores sit at about half the true shift,
+  so the centroid, which weighs the flanks, reads more of it than the peak or the median.
+  The shift is not lost to the wings,
+  which hold 8 to 9% of the flux in the recovered spectra as in the true ones.
+  The red band along the edge lies in the wings, though:
+  on frame 15, a three-stage run whose shift stage follows the peaks, read at the peaks,
+  has +9.7 km/s there, against +23.7 when it follows and is read at the centroids.
+- **A flat first guess recovers the full shift, with a ghost five to eight times as strong.**
+  On a synthetic frame whose spectra were moved by an invented field of flows,
+  6 km/s rms on a scale of 4″ and unrelated to the intensity,
+  MART from the flat first guess recovered 0.81 of the shifts over 3″ after 56 updates,
+  against about half from the Gaussian guess.
+  But its ghost was five to eight times as strong,
+  with bands of red and blue along y on every bright feature,
+  its correlations over 3″ were 0.38 to 0.46, and its errors 7.5 to 10 km/s.
+  So the shrinkage comes from the shape of the Gaussian guess, not from its being at rest,
+  and a flat guess is no way out.
+- **How a Doppler map is scored moves its scores a lot.**
+  The smoothed scores of the first look were first taken only over the cells
+  whose smoothed intensity is at least a fifth of its largest value.
+  Over 3″ that keeps the brightest 37% of the raster, where flows are recovered best:
+  three-stage then correlates by 0.87 to 0.89 over 3″, against 0.75 to 0.77 over every cell.
+  The table above is over every cell;
+  the invented flows and the flat guess were scored the first way only.
+  And the truth repeats the raster in mirror copies,
+  which put seams along its edges and repeat its largest scales;
+  passes of SUMER side by side would avoid both.
+
+So M8 keeps the thermal widths of the first guess of tempest and its stopping rule,
+normalizes each channel of each frame,
+cuts its support to the field stop of its model,
+leaves out the pixels tempest left out,
+and reads Doppler shifts as centroids.
+How much of a Doppler shift MART recovers, and the light which the model lacks,
+are open; see `Risks and open questions`_.
+
 Risks and open questions
 ------------------------
 
@@ -879,12 +1215,14 @@ The rest are questions to settle before the milestone that needs them.
   On the matrices of M7 at production, an iteration took 1.0 s for one spectral line
   and 1.9 s for two, so about 6.5 s for the seven lines of ESIS:
   nearly three times the 2.3 s scaled before from a synthetic operator 14 times smaller.
-  On those of M6, without the exact zeros, an iteration takes 5.4 to 6.1 s
-  for all seven lines and one frame,
+  On those of M6, without the exact zeros, an iteration for all seven lines and one frame
+  took 5.4 to 6.1 s in the benchmark of M6 and 4.0 s on frame 15 of the flight,
   and four frames at once took 0.6 of the time of the four one at a time.
-  At the iteration counts assumed before,
-  the 30 frames would take about 60 minutes one at a time
-  and about 40 in batches of four, against the hour of the gate of M8.
+  Tempest recorded 558 iterations for the 30 frames, 16 to 19 for each,
+  so on the host they would take 37 to 57 minutes one at a time
+  and 22 to 34 minutes in batches of four,
+  plus 7 to 8 minutes to build the matrices once,
+  against the hour of the gate of M8.
 - **A** ``device`` **option or a separate inverter (M5).**
   The design assumes the fast path goes inside :class:`~ctis.inverters.MartInverter`,
   on a GPU behind a ``device`` option, rather than in a separate inverter.
@@ -927,6 +1265,10 @@ The rest are questions to settle before the milestone that needs them.
   The fast path should keep that of the reference path:
   today ctis stops when :math:`\langle \chi^2 \rangle` improves by less than 1e-3.
   Tempest used 1e-2, and the PSF tutorial stops at :math:`\langle \chi^2 \rangle \leq 1`.
+  On frame 15, stopping at the :math:`\langle \chi^2 \rangle` of the product of tempest
+  would stop after 5 updates, inside the ghost of the first update,
+  where the rule of tempest stops after 18;
+  see `Frame 15 on the host`_.
 - **Coordination (M3, M8).**
   M3 generalizes the ``torch`` ``Regridder`` of a teammate,
   and M8 ports the tempest scripts of the same teammate.
@@ -1015,3 +1357,50 @@ The rest are questions to settle before the milestone that needs them.
   and 2.7 against 2.8 at 256 by 256.
   Launching without the wrappers of ``numba`` could cut it;
   at ESIS scale it is negligible.
+- **How much of a Doppler shift MART recovers (M8).**
+  On synthetic frames with the Doppler shifts of SUMER,
+  MART recovers a third to a half of them over 3″,
+  a fifth to a third over 12″,
+  and nothing of their mean over the field;
+  see `Frame 15 on the host`_.
+  A Level-4 product with Doppler shifts needs that response measured and stated beside it,
+  or a way of running MART which recovers more.
+  An intensity stage removes the ghost of the first update,
+  and a shift stage scales the recovered flows up without changing their pattern,
+  but either in :class:`~ctis.inverters.MartInverter` would be new public API,
+  and neither is designed.
+  Not yet tried:
+  shift steps split by scale, with the part over about 12″ scaled up the most;
+  whether the images prefer the true flows at large scales,
+  by their :math:`\langle \chi^2 \rangle` with and without them;
+  a truth of passes of SUMER side by side instead of mirror copies of one;
+  frame 15 itself with a shift stage;
+  and a first guess for the intensity of Mg X from a DEM of AIA,
+  which reaches the temperature of Mg X but not that of O V,
+  and would help tell Mg X from O IV in the window they share.
+  The archive of the flight holds only the 193 and 304 Å images of AIA,
+  and registering AIA to ESIS is the main risk of that.
+- **Light which the model lacks (M8, M9).**
+  The images of frame 15 hold light beyond the edges of the field,
+  which a model without a PSF or scattered light
+  can explain only with redshifted voxels at the edge,
+  so the edges of the field are red by about 14 km/s in the product of tempest
+  and by about 20 km/s on the host.
+  A PSF or a model of the scattered light would give that light its place;
+  M9 applies blurs beside the matrix, and an optical PSF can go the same way.
+  Until then, the Doppler shifts near the edges of the field are not to be trusted.
+- **The radiance of the distributed product (M8).**
+  On today's model the scene of frame 15 holds a fifth to two fifths of the radiance
+  of the FITS files of tempest, depending on the line, in the unit both give.
+  Whether the export of tempest scaled its solution,
+  or the model has changed that much since, is not known,
+  and the second gate of M8, which compares the cube with those files, needs it known.
+- **The throughput of each channel (M8).**
+  The four channels of the flight differ in throughput by up to half,
+  where the model gives them about the same,
+  and their ratios of O V to He I differ from the model by 4 to 11%.
+  Tempest normalized each channel of each frame to channel 0,
+  and left out gains for each channel and window.
+  M8 normalizes the channels too,
+  and needs a decision on whether to fit a gain for each channel and window,
+  which would correct the ratios between the lines as well.
