@@ -49,6 +49,7 @@ def correlation_residual(
     observed: na.ScalarArray,
     expected: na.ScalarArray,
     axis: None | str | Sequence[str] = None,
+    where: bool | na.AbstractScalar = True,
 ) -> na.ScalarArray:
     """
     Compute Pearson's correlation coefficient between the expected values
@@ -62,10 +63,15 @@ def correlation_residual(
         The values predicted by the model.
     axis
         The logical axis or axes over which to average the result.
+    where
+        The values to correlate, as booleans which are true for each of them,
+        such as the pixels of the sensor which an instrument models.
+        The others are left out, whatever they hold, not a number included.
+        By default, every value is correlated.
     """
 
     residual = observed - expected
 
-    r = na.stats.pearsonr(expected, residual, axis=axis)
+    r = na.stats.pearsonr(expected, residual, axis=axis, where=where)
 
     return r

@@ -2074,3 +2074,154 @@ def test__call__optika_lines() -> None:
 
     assert error.max() < instrument_lines._tolerance_vmr
     assert error.max() > 1e-8
+
+
+def _where_sensor(
+    a: ctis.instruments.AbstractInstrument,
+    images: na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
+) -> na.ScalarArray:
+    """
+    The pixels of the sensor of `a` which an instrument models if it leaves
+    out a band of columns across the middle of the first channel, which its
+    images are bright in, and a border of two pixels around every sensor.
+    """
+    axis_x, _ = a.axis_sensor_xy
+    axes = (*a._axis_channel, *a.axis_sensor_xy)
+    values = na.value(images.outputs)
+
+    result = na.ScalarArray.ones({ax: values.shape[ax] for ax in axes}, dtype=bool)
+    num_x = values.shape[axis_x]
+    first = {ax: 0 for ax in a._axis_channel}
+    band = first | {axis_x: slice(num_x // 3, num_x // 2)}
+    result[band] = False
+    for ax in a.axis_sensor_xy:
+        result[{ax: slice(None, 2)}] = False
+        result[{ax: slice(-2, None)}] = False
+
+    assert np.any(values[band] > 0)
+
+    return result
+
+
+@pytest.mark.parametrize("kind", ["ideal", "optika"])
+def test__call__where_sensor(kind: str) -> None:
+    """
+    The pixels which the instrument does not model have no part in an
+    inversion, whatever the images hold there.
+    On the matrices, it takes the same path to the same solution as the
+    iteration on the methods of the instrument, and the same, bit for bit,
+    whether the images hold zero, not a number or anything else there, with
+    a merit which is finite and which differs from that of the instrument
+    which models every pixel.
+    """
+    if kind == "ideal":
+        instrument_kind = instrument
+        images_kind = images
+    else:
+        instrument_kind = _instrument_optika(vignetted=True)
+        images_kind = _images_optika(instrument_kind)
+
+    where = _where_sensor(instrument_kind, images_kind)
+    a = ctis.inverters.MartInverter(
+        instrument=dataclasses.replace(instrument_kind, where_sensor=where),
+        num_iteration=6,
+        threshold_convergence=-np.inf,
+    )
+
+    outputs = images_kind.outputs
+    unit = na.unit_normalized(outputs)
+    held = {
+        "zero": np.where(where, outputs, 0),
+        "not a number": np.where(where, outputs, np.nan),
+        "large": np.where(where, outputs, 1e30 * unit),
+    }
+    held = {name: images_kind.replace(outputs=value) for name, value in held.items()}
+
+    assert _uses_operators(a, held["large"])
+
+    with pytest.warns(UserWarning, match="Max number of iterations"):
+        result = a(held["large"])
+    with pytest.warns(UserWarning, match="Max number of iterations"):
+        expected = _reference(a, held["large"])
+
+    assert np.all(np.isfinite(result.mean_chi_squared))
+    assert np.all(np.isfinite(result.correlation_residual))
+    _assert_same(result, expected)
+
+    for name in ("zero", "not a number"):
+        with pytest.warns(UserWarning, match="Max number of iterations"):
+            result_other = a(held[name])
+        for field in ("mean_chi_squared", "correlation_residual"):
+            assert np.array_equal(
+                getattr(result_other, field).ndarray,
+                getattr(result, field).ndarray,
+            ), name
+        assert np.array_equal(
+            result_other.solutions.outputs.ndarray,
+            result.solutions.outputs.ndarray,
+        ), name
+
+        # and so it does on the methods of the instrument, whose results
+        # are given the same images to compare
+        with pytest.warns(UserWarning, match="Max number of iterations"):
+            expected_other = _reference(a, held[name])
+        _assert_same(
+            dataclasses.replace(expected_other, images=held["large"]), expected
+        )
+
+    with pytest.warns(UserWarning, match="Max number of iterations"):
+        every = dataclasses.replace(a, instrument=instrument_kind)(held["zero"])
+
+    assert not np.allclose(
+        every.mean_chi_squared.ndarray,
+        result.mean_chi_squared.ndarray,
+    )
+
+
+def test__call__where_sensor_every_pixel() -> None:
+    """
+    An instrument which models every pixel of its sensor, whether it names
+    them or not, is inverted on its matrices to the same solution, with the
+    same merit, bit for bit.
+    """
+    shape = _where_sensor(instrument, images).shape
+    where = na.ScalarArray.ones(shape, dtype=bool)
+
+    a = ctis.inverters.MartInverter(instrument=instrument, threshold_convergence=1e-2)
+    b = dataclasses.replace(
+        a,
+        instrument=dataclasses.replace(instrument, where_sensor=where),
+    )
+
+    assert _uses_operators(b, images)
+
+    result = b(images)
+    expected = a(images)
+
+    assert result.num_iteration == expected.num_iteration
+    for field in ("mean_chi_squared", "correlation_residual"):
+        assert np.array_equal(
+            getattr(result, field).ndarray,
+            getattr(expected, field).ndarray,
+        )
+    assert np.array_equal(
+        result.solutions.outputs.ndarray,
+        expected.solutions.outputs.ndarray,
+    )
+
+
+def test__call__where_sensor_channel() -> None:
+    """
+    An instrument which leaves out every pixel of a channel is refused,
+    since an inversion would have nothing to fit there, and could never
+    converge.
+    """
+    where = _where_sensor(instrument, images)
+    where[{ax: 0 for ax in instrument._axis_channel}] = False
+
+    a = ctis.inverters.MartInverter(
+        instrument=dataclasses.replace(instrument, where_sensor=where),
+    )
+
+    with pytest.raises(ValueError, match="every pixel of the channel at"):
+        a(images)

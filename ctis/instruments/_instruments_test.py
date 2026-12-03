@@ -61,6 +61,29 @@ def _scene_frames(
     )
 
 
+def _where_sensor(
+    a: ctis.instruments.AbstractInstrument,
+) -> na.ScalarArray:
+    """
+    The pixels of the sensor of `a` which an instrument models if it leaves
+    out those which the light of the scene of :func:`_scene` lands on in the
+    first channel, and a border of one pixel around every sensor.
+    """
+    image = a.image(_scene(a).outputs, noise=False).outputs
+    axes = (*a._axis_channel, *a.axis_sensor_xy)
+
+    lit = na.value(image) > 0
+
+    result = na.ScalarArray.ones({ax: image.shape[ax] for ax in axes}, dtype=bool)
+    first = {ax: 0 for ax in a._axis_channel}
+    result[first] = ~lit[first]
+    for ax in a.axis_sensor_xy:
+        result[{ax: 0}] = False
+        result[{ax: ~0}] = False
+
+    return result
+
+
 def _coordinates_kind(
     c: (
         na.AbstractSpectralPositionalVectorArray
@@ -886,6 +909,178 @@ class AbstractTestAbstractInstrument(
                 a.snr(scene.replace(inputs=inputs))
                 pytest.fail(f"gave a ratio to a scene with {name}")  # pragma: nocover
 
+    @pytest.mark.parametrize("noise", [False, True])
+    @pytest.mark.parametrize("integrate", [False, True])
+    def test_image_where_sensor(
+        self,
+        a: ctis.instruments.AbstractInstrument,
+        integrate: bool,
+        noise: bool,
+    ) -> None:
+        """
+        The images of an instrument which does not model some pixels of its
+        sensor are zero there, with an uncertainty of zero, with or without
+        noise, and elsewhere they are those of the instrument which models
+        every pixel.
+        """
+        where = _where_sensor(a)
+        b = dataclasses.replace(a, where_sensor=where)
+        scene = _scene(a).outputs
+        kwargs = dict(integrate=integrate, noise=noise, uncertainty=True)
+
+        result = b.image(scene, **kwargs).outputs
+        expected = a.image(scene, **kwargs).outputs
+
+        assert isinstance(result, na.NormalUncertainScalarArray)
+        assert np.all(np.where(where, 0, result.nominal) == 0)
+        assert np.all(np.where(where, 0, result.width) == 0)
+        assert np.all(result.width == np.where(where, expected.width, 0))
+
+        # the noise drawn is that of each image, and the light of this scene
+        # is too faint for a draw to light every pixel which it lands on
+        if not noise:
+            assert np.all(result.nominal == np.where(where, expected.nominal, 0))
+
+            # the pixels left out are lit in the images of every pixel
+            assert np.any(np.where(where, 0, expected.nominal) > 0)
+
+    @pytest.mark.parametrize("integrate", [False, True])
+    def test_backproject_where_sensor(
+        self,
+        a: ctis.instruments.AbstractInstrument,
+        integrate: bool,
+    ) -> None:
+        """
+        An instrument which does not model some pixels of its sensor takes
+        nothing from them, whatever the images hold there: its backprojection
+        of images which are not a number there is that of the instrument
+        which models every pixel of images which are zero there.
+        """
+        where = _where_sensor(a)
+        b = dataclasses.replace(a, where_sensor=where)
+        scene = _scene_frames(a, shape_frames=dict())
+        image = a.image(scene, integrate=integrate, noise=False).outputs
+
+        result = b.backproject(np.where(where, image, np.nan), integrate=integrate)
+        expected = a.backproject(np.where(where, image, 0), integrate=integrate)
+
+        assert np.all(np.isfinite(na.value(result.outputs)))
+        assert np.all(result.outputs == expected.outputs)
+        assert not np.all(
+            result.outputs == a.backproject(image, integrate=integrate).outputs
+        )
+
+    def test_snr_where_sensor(
+        self,
+        a: ctis.instruments.AbstractInstrument,
+    ) -> None:
+        """
+        The ratio of a pixel of the scene of an instrument which does not
+        model some pixels of its sensor leaves those out: it is that of the
+        images of the instrument which models every pixel, summed over the
+        others.
+        """
+        shape = na.shape(a.coordinates_scene.position)
+        index = {ax: (shape[ax] - 1) // 2 for ax in a.axis_scene_xy}
+        scene = _scene(a)
+        where = _where_sensor(a)
+        read_noise = 5
+
+        images = (
+            self._with_read_noise(a, 0 * u.electron)
+            .image(
+                scene,
+                integrate=False,
+                noise=False,
+                uncertainty=True,
+            )
+            .outputs
+        )
+        signal = images.nominal.sum(a.axis_wavelength).to(u.electron).value
+        variance = np.square(images.width).sum(a.axis_wavelength)
+        variance = variance.to(u.electron**2).value + read_noise**2
+        expected = np.where(where, np.square(signal) / variance, 0)
+        expected = np.sqrt(expected.sum((*a._axis_channel, *a.axis_sensor_xy)))
+
+        b = dataclasses.replace(a, where_sensor=where)
+        b = self._with_read_noise(b, read_noise * u.electron)
+        result = b.snr(scene)
+
+        assert np.allclose(
+            result[index].ndarray,
+            expected.ndarray,
+            rtol=1e-12,
+            atol=0,
+        )
+
+        # the light which lands on the pixels left out is no longer measured
+        a = self._with_read_noise(a, read_noise * u.electron)
+        assert np.all(result[index] < a.snr(scene)[index])
+
+    def test_where_sensor_every_pixel(
+        self,
+        a: ctis.instruments.AbstractInstrument,
+    ) -> None:
+        """
+        An instrument which models every pixel of its sensor, whether it
+        names them or not, gives the images, the backprojection and the
+        ratios of one which leaves the pixels unnamed, bit for bit.
+        """
+        where = _where_sensor(a)
+        scene = _scene_frames(a, shape_frames=dict())
+        image = a.image(scene, noise=False, uncertainty=True).outputs
+
+        named = na.ScalarArray.ones(where.shape, dtype=bool)
+        for every in (named, na.ScalarArray(np.True_)):
+            b = dataclasses.replace(a, where_sensor=every)
+            result = b.image(scene, noise=False, uncertainty=True).outputs
+
+            assert np.all(result.nominal == image.nominal)
+            assert np.all(result.width == image.width)
+            assert np.all(
+                b.backproject(image.nominal).outputs
+                == a.backproject(image.nominal).outputs
+            )
+            assert np.all(b.snr(scene) == a.snr(scene))
+
+    def test_where_sensor_invalid(
+        self,
+        a: ctis.instruments.AbstractInstrument,
+    ) -> None:
+        """
+        The pixels which an instrument models are refused if they are not
+        given as a named array of booleans, if they have an axis other than
+        those of the channels and of the sensor, if they have another number
+        of elements than the images along one of those, or if they leave out
+        every pixel of a channel, by every method which takes them.
+        """
+        where = _where_sensor(a)
+        axis_x, _ = a.axis_sensor_xy
+        scene = _scene(a).outputs
+        image = a.image(scene, noise=False).outputs
+        wavelength = na.ScalarArray(np.array([True, False]), axes=a.axis_wavelength)
+
+        # every pixel of the first channel left out
+        dead = where.copy()
+        dead[{ax: 0 for ax in a._axis_channel}] = False
+
+        cases = [
+            (TypeError, "should be an array of booleans", where * 1.0),
+            (TypeError, "whose axes have no names", where.ndarray),
+            (ValueError, "which is not one of the axes", where & wavelength),
+            (ValueError, "elements along", where[{axis_x: slice(1, None)}]),
+            (ValueError, "every pixel of the channel at", dead),
+            (ValueError, "every pixel of every channel", na.ScalarArray(np.False_)),
+        ]
+        for error, message, invalid in cases:
+            b = dataclasses.replace(a, where_sensor=invalid)
+            with pytest.raises(error, match=message):
+                b.image(scene, noise=False)
+            with pytest.raises(error, match=message):
+                b.backproject(image)
+            with pytest.raises(error, match=message):
+                b.snr(scene)
+
 
 def _psf(a: ctis.instruments.IdealInstrument) -> na.ScalarArray:
     """
@@ -1044,6 +1239,82 @@ class AbstractTestAbstractLinearInstrument(
 
         _assert_same_matrix(operators.forward, forward)
         _assert_same_matrix(operators.backward, backward)
+
+    def test__operators_where_sensor(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+    ) -> None:
+        """
+        The operators of an instrument which does not model some pixels of
+        its sensor give images which are zero there, with no noise, and take
+        nothing from those pixels, whatever they hold, around the matrices
+        of the instrument which models every pixel.
+        Assigning the pixels keeps the matrices and the factors around them,
+        and the operators keep a copy of the pixels, which does not change if
+        they are changed in place.
+        """
+        a = self._with_read_noise(a, 5 * u.electron)
+        operators = a._operators()
+        shape_scene = operators.shape_scene
+        shape_images = operators.shape_images
+
+        where = _where_sensor(a)
+        a.where_sensor = where
+        result = a._operators()
+
+        assert result is not operators
+        for field in dataclasses.fields(operators):
+            if field.init and field.name != "where":
+                value = getattr(result, field.name)
+                assert value is getattr(operators, field.name), field.name
+        assert np.array_equal(result.where, where.ndarray_aligned(tuple(shape_images)))
+        assert np.array_equal(
+            result.where_pixel, result.where.reshape(a.num_channel, -1)
+        )
+
+        # a copy of their own, and writable, as the compiled code takes the
+        # pixels of operators which model every pixel
+        assert not np.shares_memory(result.where, where.ndarray)
+        assert not np.shares_memory(result.where_pixel, where.ndarray)
+        assert result.where_pixel.flags.writeable
+
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=tuple(shape_scene.values()) + (2,))
+        modeled = result.where[..., np.newaxis]
+
+        images, variance = result.image(scene)
+        images_every, variance_every = operators.image(scene)
+
+        assert np.all(variance_every > 0)
+        assert np.array_equal(images, np.where(modeled, images_every, 0))
+        assert np.array_equal(variance, np.where(modeled, variance_every, 0))
+
+        # the photons of each line, which noise is drawn from
+        dims_line = (1,) * len(operators.shape_line)
+        modeled_line = result.where.reshape(
+            tuple(operators.shape_channel.values())
+            + dims_line
+            + tuple(operators.shape_sensor.values())
+            + (1,)
+        )
+        assert np.array_equal(
+            result.photons(scene),
+            np.where(modeled_line, operators.photons(scene), 0),
+        )
+
+        backprojected = result.backproject(np.where(modeled, images_every, np.nan))
+        expected = operators.backproject(images)
+
+        assert np.all(np.isfinite(backprojected))
+        assert np.array_equal(backprojected, expected)
+
+        # every pixel again, on the same matrices
+        a.where_sensor = None
+        result = a._operators()
+
+        assert result.where is None
+        assert result.forward is operators.forward
+        assert np.array_equal(result.image(scene)[0], images_every)
 
 
 velocity = na.linspace(-500, 500, axis="wavelength", num=21) * u.km / u.s

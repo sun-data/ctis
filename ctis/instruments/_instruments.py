@@ -349,7 +349,9 @@ class AbstractInstrument(
         sensor is left out, so this ratio is an upper limit to how well the
         line profile of a pixel can be measured, and how far below it an
         inversion lands depends on the scene.
-        Light which misses the sensor adds nothing to it.
+        Light which misses the sensor adds nothing to it, and neither does
+        light which lands on a pixel that the instrument does not model, see
+        :attr:`where_sensor`.
 
         If the scene has several spectral lines, the ratio is that of each
         line of a pixel alone.
@@ -470,6 +472,36 @@ class AbstractInstrument(
         """
         The logical axes of :attr:`coordinates_sensor` corresponding to
         changing position coordinate.
+        """
+
+    @property
+    @abc.abstractmethod
+    def where_sensor(self) -> None | na.AbstractScalarArray:
+        r"""
+        The pixels of the sensor which this instrument models, as an array of
+        booleans which is true for each of them, or :obj:`None` for every
+        pixel.
+
+        A pixel which it does not model, such as one which something outside
+        the model shades, has no part in an inversion.
+        :meth:`image` gives it no light and no noise, so the images are zero
+        there, with an uncertainty of zero, and :meth:`backproject` takes
+        nothing from it, whatever the images hold there, not a number
+        included.
+        So :class:`~ctis.inverters.MartInverter` leaves it out of the mean
+        :math:`\chi^2`, as it leaves out any pixel without noise, and out of
+        the correlation of the residual.
+
+        It has the two axes of :attr:`axis_sensor_xy`, and those of
+        :attr:`axis_channel` if it differs from one channel to another, and
+        it is the same along any of those which it does not have.
+        It can have no other axis: an image is summed over the wavelengths
+        and the spectral lines of the scene, and every frame of an inversion
+        is imaged by the same instrument.
+
+        It cannot leave out every pixel of a channel, where an inversion
+        would have nothing to fit: a channel without data is left out of the
+        instrument instead.
         """
 
     @property
@@ -619,6 +651,119 @@ class AbstractInstrument(
         )
 
         return image.outputs
+
+    def _where_sensor_checked(
+        self,
+        shape: dict[str, int],
+    ) -> None | na.AbstractScalarArray:
+        """
+        :attr:`where_sensor` as an explicit array, checked against the images
+        that it applies to, or :obj:`None` if this instrument models every
+        pixel.
+
+        Parameters
+        ----------
+        shape
+            The axes of the images and their lengths.
+
+        Raises
+        ------
+        TypeError
+            If it is not a named array of booleans.
+        ValueError
+            If it has an axis which is not one of the channels or of the
+            sensor, or a number of elements along an axis of the images
+            which is neither one nor the number that the images have, or if
+            it leaves out every pixel of a channel.
+        """
+        where = self.where_sensor
+        if where is None:
+            return None
+
+        # a plain array has no names for its axes, which say which of them
+        # are those of the channels and which those of the sensor
+        if not isinstance(where, na.AbstractArray) and np.ndim(where) > 0:
+            raise TypeError(
+                f"`where_sensor` should be a named array of booleans, which are "
+                f"true for each pixel that the instrument models, but it is a "
+                f"`{type(where).__name__}`, whose axes have no names."
+            )
+
+        where = na.as_named_array(where)
+        if isinstance(where, na.AbstractScalarArray):
+            where = where.explicit
+
+        dtype = None
+        if isinstance(where, na.AbstractScalarArray):
+            dtype = np.asarray(where.ndarray).dtype
+        if dtype is None or dtype.kind != "b":
+            kind = f"of type `{dtype}`" if dtype is not None else "of something else"
+            raise TypeError(
+                f"`where_sensor` should be an array of booleans, which are true "
+                f"for each pixel that the instrument models, but it is a "
+                f"`{type(where).__name__}` {kind}."
+            )
+
+        axes = (*self._axis_channel, *self.axis_sensor_xy)
+        for ax, num in where.shape.items():
+            if ax not in axes:
+                raise ValueError(
+                    f"`where_sensor` has the axis {ax!r}, which is not one of the "
+                    f"axes of the channels or of the sensor, {axes}."
+                )
+            if num not in (1, shape.get(ax, num)):
+                raise ValueError(
+                    f"`where_sensor` has {num} elements along {ax!r}, where the "
+                    f"images have {shape[ax]}."
+                )
+
+        # a channel without a pixel to fit would have no merit, so an
+        # inversion could never converge
+        axis = tuple(ax for ax in self.axis_sensor_xy if ax in where.shape)
+        modeled = np.any(where, axis=axis) if axis else where
+        if not np.all(modeled):
+            index = dict()
+            if modeled.shape:
+                first = np.argmax(~modeled)
+                index = {ax: i.ndarray.item() for ax, i in first.items()}
+            channel = f"the channel at {index}" if index else "every channel"
+            raise ValueError(
+                f"`where_sensor` leaves out every pixel of {channel}, where an "
+                f"inversion would have nothing to fit. A channel without data "
+                f"is left out of the instrument instead."
+            )
+
+        return where
+
+    def _masked(
+        self,
+        a: na.AbstractScalar,
+    ) -> na.AbstractScalar:
+        """
+        Images, or anything else with the axes of images, with zero in every
+        pixel which this instrument does not model, whatever they hold there,
+        and what they hold in every other pixel, see :attr:`where_sensor`.
+
+        Images with a normal uncertainty have an uncertainty of zero in
+        those pixels too.
+
+        Parameters
+        ----------
+        a
+            The images.
+        """
+        where = self._where_sensor_checked(na.shape(a))
+        if where is None:
+            return a
+
+        if isinstance(a, na.NormalUncertainScalarArray):
+            return dataclasses.replace(
+                a,
+                nominal=np.where(where, a.nominal, 0),
+                width=np.where(where, a.width, 0),
+            )
+
+        return np.where(where, a, 0)
 
     def _operators(
         self,
@@ -786,9 +931,12 @@ class AbstractLinearInstrument(
         Weights which were released are computed again if they are needed.
 
         The factors around the matrices follow the fields of this instrument
-        that they are computed from, :attr:`_fields_factors`: if any of
-        those has been assigned since the operators were assembled, the
-        factors are computed again, on the same matrices.
+        that they are computed from, :attr:`_fields_factors`: if any of those
+        has been assigned since the operators were assembled, the factors are
+        computed again, on the same matrices.
+        The operators follow the pixels that it models too,
+        :attr:`where_sensor`, and if those are all that has been assigned,
+        they keep their factors as well as their matrices.
         The matrices themselves are kept for as long as :attr:`weights` would
         be.
 
@@ -814,7 +962,9 @@ class AbstractLinearInstrument(
         if self._overridden():
             return None
 
-        fields = self._fields_factors
+        # the pixels which the instrument models are applied around the
+        # matrices, as the factors are, for every instrument
+        fields = (*self._fields_factors, self.where_sensor)
 
         kept = self._operators_kept
         if kept is not None and kept[0] == dtype:
@@ -824,9 +974,12 @@ class AbstractLinearInstrument(
                 return operators if isinstance(operators, Operators) else None
 
             # only the factors depend on those fields, so the matrices,
-            # which are the expensive part, are kept
+            # which are the expensive part, are kept, and so are the factors
+            # if only the pixels which the instrument models have changed
             if isinstance(operators, Operators):
-                operators = self._operators_refreshed(operators)
+                pairs = zip(fields[:~0], fields_kept[:~0])
+                factors = any(a is not b for a, b in pairs)
+                operators = self._operators_refreshed(operators, factors=factors)
                 self._operators_kept = (dtype, fields, operators)
                 return operators if isinstance(operators, Operators) else None
 
@@ -858,28 +1011,67 @@ class AbstractLinearInstrument(
 
         return super()._operators_reason(dtype)
 
-    def _operators_refreshed(self, operators: Operators) -> Operators | str:
+    def _operators_refreshed(
+        self,
+        operators: Operators,
+        factors: bool,
+    ) -> Operators | str:
         """
-        Operators on the same matrices, with the factors around them computed
-        again from the fields of this instrument, or the reason that the
-        fields can no longer be expressed as those factors.
+        Operators on the same matrices, with the pixels that this instrument
+        models taken again from :attr:`where_sensor`, and the factors around
+        the matrices computed again from the fields of this instrument if
+        asked for, or the reason that the fields can no longer be expressed
+        as those factors.
 
         Parameters
         ----------
         operators
             The operators whose matrices to keep.
+        factors
+            Whether to compute the factors again, or to keep those of
+            `operators`, which are still those of this instrument if only the
+            pixels that it models have changed.
         """
-        factors = self._factors(
-            shape_channel=operators.shape_channel,
-            shape_line=operators.shape_line,
-            shape_scene=operators.shape_scene,
-            shape_sensor=operators.shape_sensor,
-            dtype=operators.dtype,
-        )
-        if isinstance(factors, str):
-            return factors
+        computed = dict()
+        if factors:
+            computed = self._factors(
+                shape_channel=operators.shape_channel,
+                shape_line=operators.shape_line,
+                shape_scene=operators.shape_scene,
+                shape_sensor=operators.shape_sensor,
+                dtype=operators.dtype,
+            )
+            if isinstance(computed, str):
+                return computed
 
-        return dataclasses.replace(operators, **factors)
+        where = self._where_pixels(operators.shape_images)
+
+        return dataclasses.replace(operators, where=where, **computed)
+
+    def _where_pixels(
+        self,
+        shape_images: dict[str, int],
+    ) -> None | np.ndarray:
+        """
+        :attr:`where_sensor` as a plain array of booleans with the axes of the
+        images, in order, each of length one if it does not vary along it, or
+        :obj:`None` if this instrument models every pixel, which is how the
+        operators of this instrument take it.
+
+        The array is a copy, so that operators made from it do not change if
+        :attr:`where_sensor` is changed in place.
+
+        Parameters
+        ----------
+        shape_images
+            The axes of the images and their lengths: those of the channels,
+            followed by the two spatial axes of the sensor.
+        """
+        where = self._where_sensor_checked(shape_images)
+        if where is None:
+            return None
+
+        return np.array(where.ndarray_aligned(tuple(shape_images)), dtype=bool)
 
     def _factors(
         self,
@@ -1160,6 +1352,10 @@ class AbstractLinearInstrument(
         if isinstance(factors, str):
             return factors
 
+        # checked here, before the matrices are assembled, which takes far
+        # longer
+        where = self._where_pixels(shape_channel | shape_sensor)
+
         def shape_block(index: dict[str, slice]) -> dict[str, int]:
             """
             The orthogonal axes of the weights and the length of a block
@@ -1258,6 +1454,7 @@ class AbstractLinearInstrument(
             shape_scene=shape_scene,
             shape_sensor=shape_sensor,
             shape_line=shape_line,
+            where=where,
             **factors,
         )
 
@@ -1667,6 +1864,37 @@ class IdealInstrument(
     the lines too, and the backprojection of one is spread over the
     wavelengths of every line.
     The :attr:`quantum_yield` can be different for each line.
+    """
+
+    where_sensor: None | na.AbstractScalarArray = None
+    r"""
+    The pixels of the sensor which this instrument models, as an array of
+    booleans which is true for each of them, or :obj:`None` (the default)
+    for every pixel.
+
+    A pixel which it does not model, such as one which something outside the
+    model shades, has no part in an inversion.
+    :meth:`image` gives it no light and no noise, so the images are zero
+    there, with an uncertainty of zero, and :meth:`backproject` takes
+    nothing from it, whatever the images hold there, not a number included.
+    So :class:`~ctis.inverters.MartInverter` leaves it out of the mean
+    :math:`\chi^2`, as it leaves out any pixel without noise, and out of the
+    correlation of the residual.
+
+    It has the two axes of :attr:`axis_sensor_xy`, and those of
+    :attr:`axis_channel` if it differs from one channel to another, and it
+    is the same along any of those which it does not have.
+    It can have no other axis: an image is summed over the wavelengths and
+    the spectral lines of the scene, and every frame of an inversion is
+    imaged by the same instrument.
+
+    It cannot leave out every pixel of a channel, where an inversion would
+    have nothing to fit: a channel without data is left out of the
+    instrument instead.
+
+    Assigning it keeps the matrices which this instrument has assembled, and
+    the factors around them, but a new instrument, such as one which
+    :func:`dataclasses.replace` makes, assembles its own.
     """
 
     @property
@@ -2085,9 +2313,11 @@ class IdealInstrument(
         if uncertainty:
             electrons = na.NormalUncertainScalarArray(nominal=electrons, width=width)
 
+        # the read noise above, and its width, are those of every pixel, and
+        # a pixel which the instrument does not model has neither
         return na.FunctionArray(
             inputs=self._collapse_wavelength(self.coordinates_sensor),
-            outputs=electrons,
+            outputs=self._masked(electrons),
         )
 
     def _image_weights(
@@ -2186,9 +2416,11 @@ class IdealInstrument(
         if uncertainty:
             electrons = na.NormalUncertainScalarArray(nominal=electrons, width=width)
 
+        # a pixel which the instrument does not model has neither light nor
+        # noise
         return na.FunctionArray(
             inputs=coordinates,
-            outputs=electrons,
+            outputs=self._masked(electrons),
         )
 
     def _to_unit(
@@ -2315,11 +2547,13 @@ class IdealInstrument(
             Whether the image is integrated along the wavelength axis.
         """
 
-        # convert the measured electrons back into photons
+        # convert the measured electrons back into photons, with none in the
+        # pixels which the instrument does not model, whatever they hold
         if isinstance(image, na.AbstractFunctionArray):
-            image = image.replace(outputs=image.outputs / self.quantum_yield)
+            outputs = self._masked(image.outputs) / self.quantum_yield
+            image = image.replace(outputs=outputs)
         else:
-            image = image / self.quantum_yield
+            image = self._masked(image) / self.quantum_yield
 
         result = super().backproject(
             image=image,
@@ -2463,6 +2697,37 @@ class OptikaInstrument(
     An image which is integrated along wavelength is therefore summed over
     the lines too, and the backprojection of one is spread over the
     wavelengths of every line.
+    """
+
+    where_sensor: None | na.AbstractScalarArray = None
+    r"""
+    The pixels of the sensor which this instrument models, as an array of
+    booleans which is true for each of them, or :obj:`None` (the default)
+    for every pixel.
+
+    A pixel which it does not model, such as one which something outside the
+    model shades, has no part in an inversion.
+    :meth:`image` gives it no light and no noise, so the images are zero
+    there, with an uncertainty of zero, and :meth:`backproject` takes
+    nothing from it, whatever the images hold there, not a number included.
+    So :class:`~ctis.inverters.MartInverter` leaves it out of the mean
+    :math:`\chi^2`, as it leaves out any pixel without noise, and out of the
+    correlation of the residual.
+
+    It has the two axes of :attr:`axis_sensor_xy`, and those of
+    :attr:`axis_channel` if it differs from one channel to another, and it
+    is the same along any of those which it does not have.
+    It can have no other axis: an image is summed over the wavelengths and
+    the spectral lines of the scene, and every frame of an inversion is
+    imaged by the same instrument.
+
+    It cannot leave out every pixel of a channel, where an inversion would
+    have nothing to fit: a channel without data is left out of the
+    instrument instead.
+
+    Assigning it keeps the matrices which this instrument has assembled, and
+    the factors around them, but a new instrument, such as one which
+    :func:`dataclasses.replace` makes, assembles its own.
     """
 
     @property
@@ -2897,8 +3162,10 @@ class OptikaInstrument(
             integrate=integrate and not summed,
         )
 
+        # optika images every pixel, and adds read noise to each, and a pixel
+        # which this instrument does not model has neither light nor noise
         if not summed:
-            return result
+            return result.replace(outputs=self._masked(result.outputs))
 
         axis = self._axis_spectral
         read_noise = self.system.sensor.read_noise
@@ -2921,7 +3188,7 @@ class OptikaInstrument(
 
         return na.FunctionArray(
             inputs=self._collapse_wavelength(result.inputs),
-            outputs=electrons,
+            outputs=self._masked(electrons),
         )
 
     def backproject(
@@ -2932,6 +3199,10 @@ class OptikaInstrument(
     ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
 
         values = self._values_image(image, integrate=integrate)
+
+        # the pixels which this instrument does not model hold nothing,
+        # whatever they hold
+        values = self._masked(values)
 
         # read ahead of the backprojection, so that an instrument whose
         # `axis_line` is not an axis of its scene says so before the work
