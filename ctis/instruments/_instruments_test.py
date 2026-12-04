@@ -1377,22 +1377,22 @@ instrument_ideal = ctis.instruments.IdealInstrument(
 
 # two spectral lines which overlap on the sensors, each with a quantum yield
 # of its own
-wavelength_lines = na.ScalarArray([171.0, 171.3] * u.AA, axes="line")
-wavelength_lines = wavelength_lines * (1 + velocity / astropy.constants.c)
-wavelength_lines = wavelength_lines.to(u.AA)
+wavelength_ions = na.ScalarArray([171.0, 171.3] * u.AA, axes="ion")
+wavelength_ions = wavelength_ions * (1 + velocity / astropy.constants.c)
+wavelength_ions = wavelength_ions.to(u.AA)
 
-instrument_lines = dataclasses.replace(
+instrument_ions = dataclasses.replace(
     instrument_ideal,
     coordinates_scene=na.SpectralPositionalVectorArray(
-        wavelength=wavelength_lines,
+        wavelength=wavelength_ions,
         position=position_scene,
     ),
     coordinates_sensor=na.SpectralPositionalVectorArray(
-        wavelength=wavelength_lines,
+        wavelength=wavelength_ions,
         position=position_sensor,
     ),
-    axis_line="line",
-    quantum_yield=na.ScalarArray(np.array([3.75, 2.99]), axes="line")
+    axis_ion="ion",
+    quantum_yield=na.ScalarArray(np.array([3.75, 2.99]), axes="ion")
     * u.electron
     / u.photon,
 )
@@ -1403,9 +1403,9 @@ instrument_lines = dataclasses.replace(
     argvalues=[
         instrument_ideal,
         dataclasses.replace(instrument_ideal, psf=_psf(instrument_ideal)),
-        instrument_lines,
+        instrument_ions,
     ],
-    ids=["no psf", "psf", "two lines"],
+    ids=["no psf", "psf", "two ions"],
 )
 class TestIdealInstrument(
     AbstractTestAbstractLinearInstrument,
@@ -2658,9 +2658,9 @@ def test_operators_singleton_vector() -> None:
     """
     position_ref = na.Cartesian2dVectorArray(
         x=32 * u.pix,
-        y=na.ScalarArray(32 * u.pix).add_axes("line"),
+        y=na.ScalarArray(32 * u.pix).add_axes("ion"),
     )
-    a = dataclasses.replace(instrument_lines, position_ref=position_ref)
+    a = dataclasses.replace(instrument_ions, position_ref=position_ref)
 
     operators = a._operators()
     forward, backward = _matrices_at_once(a, np.float64)
@@ -2723,7 +2723,7 @@ def _instrument_optika(
     wavelength: u.Quantity = [530, 570] * u.nm,
     material: None | optika.sensors.materials.AbstractSensorMaterial = None,
     vignetted: bool = False,
-    lines: None | u.Quantity = None,
+    ions: None | u.Quantity = None,
     axis_field: tuple[str, str] = ("scene_x", "scene_y"),
     stretched: bool = False,
 ) -> ctis.instruments.OptikaInstrument:
@@ -2740,7 +2740,7 @@ def _instrument_optika(
         responds to every wavelength in the same way.
     vignetted
         Whether to give the system a vignetting model and a field stop.
-    lines
+    ions
         The shift of each spectral line from the band, if the scene has
         several: each line then covers a band as wide as `wavelength`,
         shifted by its own amount.
@@ -2755,10 +2755,10 @@ def _instrument_optika(
 
     # the wavelengths of the scene, and the band which holds all of them
     band = na.linspace(wavelength_min, wavelength_max, axis="wavelength", num=4)
-    axis_line = None
-    if lines is not None:
-        axis_line = "line"
-        band = band + na.ScalarArray(lines, axes=axis_line)
+    axis_ion = None
+    if ions is not None:
+        axis_ion = "ion"
+        band = band + na.ScalarArray(ions, axes=axis_ion)
     low = band.min().ndarray
     high = band.max().ndarray
     width = high - low
@@ -2842,7 +2842,7 @@ def _instrument_optika(
         axis_channel="channel",
         axis_wavelength="wavelength",
         axis_scene_xy=axis_field,
-        axis_line=axis_line,
+        axis_ion=axis_ion,
     )
 
 
@@ -2853,7 +2853,7 @@ def _instrument_optika(
         _instrument_optika(material=optika.sensors.materials.e2v_ccd97()),
         _instrument_optika(
             material=optika.sensors.materials.e2v_ccd97(),
-            lines=[0, 60] * u.nm,
+            ions=[0, 60] * u.nm,
         ),
         _instrument_optika(
             material=optika.sensors.materials.e2v_ccd97(),
@@ -2864,7 +2864,7 @@ def _instrument_optika(
     ids=[
         "ideal sensor",
         "sensor whose gain varies",
-        "two lines",
+        "two ions",
         "scene named like the pixels",
     ],
 )
@@ -3133,27 +3133,27 @@ def test_optika_operators_unsupported() -> None:
 
 
 @pytest.mark.parametrize("model", ["distortion", "field_stop"])
-def test_optika_operators_system_lines(model: str) -> None:
+def test_optika_operators_system_ions(model: str) -> None:
     """
     A system with a model for each spectral line is evaluated for every line
     at once, so every block holds the lines whole, and the matrices are
     those assembled from all of the weights at once.
     """
-    a = _instrument_optika(lines=[0, 60] * u.nm)
+    a = _instrument_optika(ions=[0, 60] * u.nm)
     system = a.system
     if model == "distortion":
-        plate_scale = na.ScalarArray([0.75, 0.76] * u.arcsec / u.pix, axes="line")
+        plate_scale = na.ScalarArray([0.75, 0.76] * u.arcsec / u.pix, axes="ion")
         distortion = dataclasses.replace(system.distortion, plate_scale=plate_scale)
         system = dataclasses.replace(system, distortion=distortion)
     else:
-        radius = na.ScalarArray([15, 16] * u.arcsec, axes="line")
+        radius = na.ScalarArray([15, 16] * u.arcsec, axes="ion")
         field_stop = optika.apertures.CircularAperture(radius=radius)
         system = dataclasses.replace(system, field_stop=field_stop)
     a = dataclasses.replace(a, system=system)
 
     blocks = a._blocks()
 
-    assert "line" in a._axes_whole
+    assert "ion" in a._axes_whole
     assert len(blocks) == a._shape_wavelength["wavelength"]
     assert all(set(index) == {"wavelength"} for index in blocks)
 
@@ -3543,23 +3543,23 @@ def test_optika_operators_weights_scene(vignetted: bool) -> None:
 @pytest.mark.parametrize(
     argnames="a,kwargs",
     argvalues=[
-        (instrument_ideal, dict(axis_line="line")),
-        (_instrument_optika(), dict(axis_line="line")),
+        (instrument_ideal, dict(axis_ion="ion")),
+        (_instrument_optika(), dict(axis_ion="ion")),
         (
-            instrument_lines,
+            instrument_ions,
             dict(coordinates_sensor=instrument_ideal.coordinates_sensor),
         ),
     ],
     ids=["ideal, scene", "optika, scene", "ideal, sensor"],
 )
 @pytest.mark.parametrize("integrate", [True, False])
-def test_axis_line_unknown(
+def test_axis_ion_unknown(
     a: ctis.instruments.AbstractLinearInstrument,
     kwargs: dict,
     integrate: bool,
 ) -> None:
     """
-    An instrument whose `axis_line` is not an axis of the wavelengths of its
+    An instrument whose `axis_ion` is not an axis of the wavelengths of its
     scene, or of those of its sensor, says so, whichever of its methods is
     called.
     """
@@ -3568,27 +3568,27 @@ def test_axis_line_unknown(
 
     a = dataclasses.replace(a, **kwargs)
 
-    with pytest.raises(ValueError, match="`axis_line` is 'line'"):
+    with pytest.raises(ValueError, match="`axis_ion` is 'ion'"):
         a.image(scene, integrate=integrate, noise=False)
 
     # the values of the images, whose coordinates can be those of a sensor
     # which the instrument no longer has
-    with pytest.raises(ValueError, match="`axis_line` is 'line'"):
+    with pytest.raises(ValueError, match="`axis_ion` is 'ion'"):
         a.backproject(image.outputs, integrate=integrate)
 
-    with pytest.raises(ValueError, match="`axis_line` is 'line'"):
+    with pytest.raises(ValueError, match="`axis_ion` is 'ion'"):
         a._operators()
 
 
-def test_image_lines() -> None:
+def test_image_ions() -> None:
     """
     The image of a scene of several spectral lines is the sum of the images
     of its lines, which the instrument gives one at a time if it is not told
     that they are lines.
     The variances of the lines add, and the read noise is added once.
     """
-    a = dataclasses.replace(instrument_lines, read_noise=5 * u.electron)
-    separate = dataclasses.replace(a, axis_line=None)
+    a = dataclasses.replace(instrument_ions, read_noise=5 * u.electron)
+    separate = dataclasses.replace(a, axis_ion=None)
 
     assert a._operators() is not None
     assert separate._operators() is None
@@ -3598,14 +3598,14 @@ def test_image_lines() -> None:
     scene = _scene_frames(a, shape_frames=dict()).outputs
     brightest = a.image(scene, noise=False).outputs.max()
     scene = scene * (100 / brightest.ndarray.to_value(u.electron))
-    axis = ("line", "wavelength")
+    axis = ("ion", "wavelength")
 
     expected = separate.image(scene, integrate=False, noise=False, uncertainty=True)
     expected = expected.outputs
     nominal = expected.nominal.sum(axis)
     variance = np.square(expected.width).sum(axis) + np.square(a.read_noise)
 
-    assert expected.nominal.shape["line"] == 2
+    assert expected.nominal.shape["ion"] == 2
 
     kwargs = dict(noise=False, uncertainty=True)
 
@@ -3613,15 +3613,15 @@ def test_image_lines() -> None:
         a.image(scene, **kwargs),
         a._image_weights(scene, integrate=True, **kwargs),
     ):
-        assert "line" not in result.outputs.shape
-        assert "line" not in result.inputs.wavelength.shape
+        assert "ion" not in result.outputs.shape
+        assert "ion" not in result.inputs.wavelength.shape
         _assert_close(result.outputs.nominal, nominal)
         _assert_close(np.square(result.outputs.width), variance)
 
     # with noise, each line is drawn on its own, and the width is unchanged
     noisy = a.image(scene, noise=True, uncertainty=True).outputs
 
-    assert "line" not in noisy.shape
+    assert "ion" not in noisy.shape
     assert np.all(noisy.nominal != nominal)
     _assert_close(np.square(noisy.width), variance)
 
@@ -3633,15 +3633,15 @@ def test_image_lines() -> None:
     assert np.all(edges.max() == wavelength.max())
 
 
-def test_backproject_lines() -> None:
+def test_backproject_ions() -> None:
     """
     The backprojection of an image is spread evenly over the wavelengths of
     every spectral line, since any of them could have contributed to it, so
     each line gets its share of what it would get alone, and the total of
     the image is conserved.
     """
-    a = instrument_lines
-    separate = dataclasses.replace(a, axis_line=None)
+    a = instrument_ions
+    separate = dataclasses.replace(a, axis_ion=None)
 
     image = a.image(_scene_frames(a, shape_frames=dict()), noise=False).outputs
 
@@ -3651,11 +3651,11 @@ def test_backproject_lines() -> None:
         a.backproject(image),
         a._backproject_weights(image, integrate=True),
     ):
-        assert result.outputs.shape["line"] == 2
+        assert result.outputs.shape["ion"] == 2
         _assert_close(result.outputs, expected)
 
 
-def _instrument_optika_lines() -> ctis.instruments.OptikaInstrument:
+def _instrument_optika_ions() -> ctis.instruments.OptikaInstrument:
     """
     An instrument on a linear system of :mod:`optika` with a scene of two
     spectral lines in the extreme ultraviolet, which overlap on its sensors,
@@ -3664,29 +3664,29 @@ def _instrument_optika_lines() -> ctis.instruments.OptikaInstrument:
     return _instrument_optika(
         wavelength=[62.9, 63.1] * u.nm,
         material=optika.sensors.materials.e2v_ccd97(),
-        lines=[0, -4.6] * u.nm,
+        ions=[0, -4.6] * u.nm,
     )
 
 
-def test_optika_image_lines() -> None:
+def test_optika_image_ions() -> None:
     """
     The image of a scene of several spectral lines is the sum of the images
     of its lines, which the instrument gives one at a time if it is not told
     that they are lines.
     The variances of the lines add, and the read noise is added once.
     """
-    a = _instrument_optika_lines()
+    a = _instrument_optika_ions()
     sensor = dataclasses.replace(a.system.sensor, read_noise=5 * u.electron)
     a = dataclasses.replace(
         a,
         system=dataclasses.replace(a.system, sensor=sensor),
     )
-    separate = dataclasses.replace(a, axis_line=None)
+    separate = dataclasses.replace(a, axis_ion=None)
 
     operators = a._operators()
 
     assert operators is not None
-    assert operators.shape_line == dict(line=2)
+    assert operators.shape_line == dict(ion=2)
     assert separate._operators() is None
     assert "its weights have the axes" in separate._operators_reason()
 
@@ -3694,51 +3694,51 @@ def test_optika_image_lines() -> None:
     scene = _scene_frames(a, shape_frames=dict()).outputs
     brightest = a.image(scene, noise=False).outputs.max()
     scene = scene * (100 / brightest.ndarray.to_value(u.electron))
-    axis = ("line", "wavelength")
+    axis = ("ion", "wavelength")
 
     expected = separate.image(scene, integrate=False, noise=False, uncertainty=True)
     expected = expected.outputs
     nominal = expected.nominal.sum(axis)
     variance = np.square(expected.width).sum(axis) + np.square(sensor.read_noise)
 
-    assert expected.nominal.shape["line"] == 2
+    assert expected.nominal.shape["ion"] == 2
 
     result = a.image(scene, noise=False, uncertainty=True)
 
-    assert "line" not in result.outputs.shape
-    assert "line" not in result.inputs.wavelength.shape
+    assert "ion" not in result.outputs.shape
+    assert "ion" not in result.inputs.wavelength.shape
     _assert_close(result.outputs.nominal, nominal)
     _assert_close(np.square(result.outputs.width), variance)
 
     # with noise, the read noise is drawn once, and the width is unchanged
     noisy = a.image(scene, noise=True, uncertainty=True).outputs
 
-    assert "line" not in noisy.shape
+    assert "ion" not in noisy.shape
     assert np.all(noisy.nominal != nominal)
     _assert_close(np.square(noisy.width), variance)
 
     # and each line keeps its wavelengths if the image is not integrated
-    assert a.image(scene, integrate=False, noise=False).outputs.shape["line"] == 2
+    assert a.image(scene, integrate=False, noise=False).outputs.shape["ion"] == 2
 
 
-def test_optika_backproject_lines() -> None:
+def test_optika_backproject_ions() -> None:
     """
     The backprojection of an image is spread evenly over the wavelengths of
     every spectral line, so each line gets its share of what it would get
     alone.
     """
-    a = _instrument_optika_lines()
-    separate = dataclasses.replace(a, axis_line=None)
+    a = _instrument_optika_ions()
+    separate = dataclasses.replace(a, axis_ion=None)
 
     image = a.image(_scene_frames(a, shape_frames=dict()), noise=False).outputs
 
     result = a.backproject(image).outputs
 
-    assert result.shape["line"] == 2
+    assert result.shape["ion"] == 2
     _assert_close(result, separate.backproject(image).outputs / 2)
 
 
-def test_optika_operators_lines() -> None:
+def test_optika_operators_ions() -> None:
     """
     The operators of a scene of several spectral lines take one
     variance-to-mean ratio of the sensor for each line: their images and
@@ -3746,7 +3746,7 @@ def test_optika_operators_lines() -> None:
     within the tolerance of its own, where one ratio for both lines would be
     several percent off.
     """
-    a = _instrument_optika_lines()
+    a = _instrument_optika_ions()
     operators = a._operators()
 
     assert operators is not None
@@ -3801,3 +3801,466 @@ def test_optika_operators_lines() -> None:
 
     assert result.sum() > 0
     assert np.allclose(result, expected, rtol=1e-10, atol=1e-10 * expected.max())
+
+
+# two ions on a grid of velocities, the second of which emits two spectral
+# lines, the second of them with half the photons of the first, and each
+# line with a quantum yield of its own
+wavelength_rest_tied = na.ScalarArray([171.0, 171.3] * u.AA, axes="ion")
+
+instrument_tied = dataclasses.replace(
+    instrument_ideal,
+    coordinates_scene=na.DopplerPositionalVectorArray.from_velocity(
+        velocity=velocity,
+        wavelength_rest=wavelength_rest_tied,
+        position=position_scene,
+    ),
+    coordinates_sensor=na.DopplerPositionalVectorArray.from_velocity(
+        velocity=velocity,
+        wavelength_rest=wavelength_rest_tied,
+        position=position_sensor,
+    ),
+    axis_ion="ion",
+    axis_line="line",
+    wavelength_line=na.ScalarArray([171.0, 171.3, 171.6] * u.AA, axes="line"),
+    ratio_line=na.ScalarArray(
+        ndarray=np.array([[1, 0, 0], [0, 1, 0.5]]),
+        axes=("ion", "line"),
+    ),
+    quantum_yield=na.ScalarArray(np.array([3.75, 2.99, 3.2]), axes="line")
+    * u.electron
+    / u.photon,
+    read_noise=5 * u.electron,
+)
+
+
+def _instrument_optika_tied() -> ctis.instruments.OptikaInstrument:
+    """
+    An instrument on a linear system of :mod:`optika` with a scene of two
+    ions in the extreme ultraviolet on a grid of velocities, the second of
+    which emits two spectral lines, and a sensor which responds to each line
+    in its own way.
+    """
+    a = _instrument_optika(
+        wavelength=[62.9, 63.1] * u.nm,
+        material=optika.sensors.materials.e2v_ccd97(),
+        ions=[0, -4.6, -2.0] * u.nm,
+    )
+    velocity_tied = na.linspace(-476, 476, axis="wavelength", num=4) * u.km / u.s
+    return dataclasses.replace(
+        a,
+        coordinates_scene=na.DopplerPositionalVectorArray.from_velocity(
+            velocity=velocity_tied,
+            wavelength_rest=na.ScalarArray([63.0, 58.4] * u.nm, axes="ion"),
+            position=a.coordinates_scene.position,
+        ),
+        axis_ion="ion",
+        axis_line="line",
+        wavelength_line=na.ScalarArray([63.0, 58.4, 61.0] * u.nm, axes="line"),
+        ratio_line=na.ScalarArray(
+            ndarray=np.array([[1, 0, 0], [0, 1, 0.5]]),
+            axes=("ion", "line"),
+        ),
+    )
+
+
+def _ratio_tied(ratio: list[list[float]]) -> na.ScalarArray:
+    """Ratios of the lines of the ions of :data:`instrument_tied`, given as rows."""
+    return na.ScalarArray(np.array(ratio), axes=("ion", "line"))
+
+
+def _flux_lines(a: ctis.instruments.AbstractLinearInstrument) -> np.ndarray:
+    """The sum of the weights of each spectral line of `a`, every element of them."""
+    array, _, _ = a.weights
+    num = array.shape["line"]
+    flux = np.zeros(num)
+    for line in range(num):
+        for _, _, values in np.ravel(array[dict(line=line)].ndarray):
+            flux[line] += np.sum(na.value(values))
+    return flux
+
+
+def _blend_expected(flux: np.ndarray) -> np.ndarray:
+    r"""
+    The weight of each line of the tied instruments in the backprojection of
+    its ion, :math:`r_l \Phi_l / \sum_m r_m \Phi_m`, from the sum of the
+    weights of each line, :math:`\Phi_l`, the first line the only one of the
+    first ion, and the other two those of the second.
+    """
+    weight = np.array([1, 1, 0.5]) * flux
+    total = np.array([weight[0], weight[1] + weight[2], weight[1] + weight[2]])
+    return weight / total
+
+
+@pytest.mark.parametrize(
+    argnames="a",
+    argvalues=[instrument_tied, _instrument_optika_tied()],
+    ids=["ideal", "optika"],
+)
+def test_lines_one_each(a: ctis.instruments.AbstractLinearInstrument) -> None:
+    """
+    Ions which each emit one line, at their rest wavelength and with a
+    ratio of one, are imaged and backprojected as ions which are told
+    nothing of lines are, on the matrices and on the methods.
+    """
+    rest = a.coordinates_scene.wavelength_rest
+    num = rest.shape["ion"]
+    kwargs = dict()
+    if isinstance(a, ctis.instruments.IdealInstrument):
+        kwargs = dict(quantum_yield=3 * u.electron / u.photon)
+
+    one = dataclasses.replace(
+        a,
+        wavelength_line=na.ScalarArray(rest.ndarray, axes="line"),
+        ratio_line=na.ScalarArray(np.eye(num), axes=("ion", "line")),
+        **kwargs,
+    )
+    told_nothing = dataclasses.replace(
+        one,
+        coordinates_scene=a.coordinates_scene.spectral_positional,
+        axis_line=None,
+        wavelength_line=None,
+        ratio_line=None,
+    )
+
+    assert one._operators() is not None
+    assert told_nothing._operators() is not None
+
+    scene = _scene(one).outputs
+    image = told_nothing.image(scene, noise=False).outputs
+
+    _assert_close(one.image(scene, noise=False).outputs, image)
+    _assert_close(
+        one.backproject(image).outputs, told_nothing.backproject(image).outputs
+    )
+
+
+def test_image_lines() -> None:
+    """
+    The image of a scene whose ions emit lines of their own is the sum of
+    the images of the lines: the photons of the scene of each ion times the
+    ratio of each of its lines, as an instrument whose ions are those lines
+    gives them.
+    The matrices give the image which the methods of the instrument give,
+    and the variances of the lines add.
+    """
+    a = instrument_tied
+
+    assert a._shape_line == dict(line=3)
+    assert a._operators() is not None
+
+    scene = _scene_frames(a, shape_frames=dict()).outputs
+
+    matrices = a._image_matrices(scene, noise=False, uncertainty=True).outputs
+    weights = a._image_weights(scene, integrate=True, noise=False, uncertainty=True)
+    weights = weights.outputs
+
+    _assert_close(matrices.nominal, weights.nominal)
+    _assert_close(np.square(matrices.width), np.square(weights.width))
+
+    lines, scene_lines = _as_ions(a, scene)
+    expected = lines.image(scene_lines, noise=False, uncertainty=True).outputs
+
+    _assert_close(weights.nominal, expected.nominal)
+    _assert_close(np.square(weights.width), np.square(expected.width))
+
+    # an image which is not integrated has a voxel for each ion, whose
+    # variance adds those of its lines, before the read noise of the sum
+    result = a.image(scene, integrate=False, noise=False, uncertainty=True).outputs
+    assert result.nominal.shape["ion"] == 2
+    assert "line" not in result.nominal.shape
+    _assert_close(result.nominal.sum(("ion", "wavelength")), weights.nominal)
+
+    variance = np.square(result.width).sum(("ion", "wavelength"))
+    _assert_close(variance + np.square(a.read_noise), np.square(weights.width))
+
+
+def _as_ions(
+    a: ctis.instruments.IdealInstrument,
+    scene: na.AbstractScalar,
+) -> tuple[ctis.instruments.IdealInstrument, na.AbstractScalar]:
+    """
+    The instrument whose ions are the lines of those of `a`, each one line,
+    and the scene of each of those lines: the photons of the scene of its
+    ion times its ratio, as the radiance of its own voxels.
+
+    Parameters
+    ----------
+    a
+        The instrument whose ions emit lines of their own.
+    scene
+        A scene of the ions of `a`.
+    """
+    lines = dataclasses.replace(
+        a,
+        coordinates_scene=a._coordinates_lines,
+        coordinates_sensor=a._coordinates_sensor_lines,
+        axis_ion="line",
+        axis_line=None,
+        wavelength_line=None,
+        ratio_line=None,
+    )
+    photons = scene * a._volume_scene / a._energy_per_photon
+    photons = a._per_line(photons) * a._ratio_lines
+    scene_lines = photons * lines._energy_per_photon / lines._volume_scene
+
+    return lines, scene_lines
+
+
+def test_lines_none() -> None:
+    """
+    Ions which are told nothing of lines are each one line, at the
+    wavelengths of the scene, with a ratio of one, and an array along the
+    ions is the same along the lines.
+    """
+    a = instrument_ions
+    x = na.ScalarArray(np.arange(2.0), axes="ion")
+
+    assert a._lines is None
+    assert a._shape_line == a._shape_ion == dict(ion=2)
+    assert a._ratio_lines == 1
+    assert a._coordinates_lines is a.coordinates_scene
+    assert a._per_line(x) is x
+    assert a._per_ion(x, weights=1) is x
+
+
+def test_snr_lines() -> None:
+    """
+    The signal-to-noise ratio of each pixel of each ion adds those of its
+    lines in quadrature, as an instrument whose ions are those lines gives
+    them.
+    """
+    a = instrument_tied
+    scene = _scene_frames(a, shape_frames=dict()).outputs
+
+    result = a.snr(scene)
+
+    assert result.shape["ion"] == 2
+    assert "line" not in result.shape
+
+    lines, scene_lines = _as_ions(a, scene)
+    squared = np.square(lines.snr(scene_lines))
+    expected = np.sqrt(
+        na.stack(
+            arrays=[
+                squared[dict(line=0)],
+                squared[dict(line=1)] + squared[dict(line=2)],
+            ],
+            axis="ion",
+        )
+    )
+
+    _assert_close(result, expected)
+
+
+def test_backproject_lines() -> None:
+    """
+    The backprojection of the image of an ion blends those of its lines,
+    each weighted by its share of the photons of the ion which reach the
+    sensors, on the matrices as on the methods of the instrument.
+    """
+    a = instrument_tied
+    operators = a._operators()
+
+    blend = _blend_expected(_flux_lines(a))
+
+    assert np.allclose(operators.blend, blend, rtol=1e-12)
+    assert np.allclose(a._blend.ndarray, blend, rtol=1e-12)
+
+    image = a.image(_scene_frames(a, shape_frames=dict()), noise=False).outputs
+
+    result = a._backproject_matrices(image).outputs
+    expected = a._backproject_weights(image, integrate=True).outputs
+
+    assert result.shape["ion"] == 2
+    assert "line" not in result.shape
+    _assert_close(result, expected)
+
+    # the image of each wavelength of each ion is backprojected too
+    image = a.image(_scene(a), integrate=False, noise=False)
+    result = a.backproject(image, integrate=False).outputs
+    assert result.shape["ion"] == 2
+    assert "line" not in result.shape
+
+
+def test_optika_image_lines() -> None:
+    """
+    On an instrument on a linear system of :mod:`optika`, the image of each
+    wavelength of each ion is the sum of those of its lines, with their
+    variances added, and is backprojected to each ion, and a backprojection
+    asked for in units of energy is that in photons times the energy which
+    the lines of an ion emit for each of its photons.
+    """
+    a = _instrument_optika_tied()
+    scene = _scene_frames(a, shape_frames=dict())
+
+    integrated = a.image(scene, noise=False).outputs
+    result = a.image(scene, integrate=False, noise=False, uncertainty=True).outputs
+
+    assert result.nominal.shape["ion"] == 2
+    assert "line" not in result.nominal.shape
+    assert np.all(result.width >= 0)
+    _assert_close(result.nominal.sum(("ion", "wavelength")), integrated)
+
+    nominal = a.image(scene, integrate=False, noise=False).outputs
+    _assert_close(nominal, result.nominal)
+
+    backprojected = a.backproject(result.nominal, integrate=False).outputs
+    assert backprojected.shape["ion"] == 2
+    assert "line" not in backprojected.shape
+
+    photons = a.backproject(integrated).outputs
+    unit_photons = na.unit_normalized(photons)
+    unit_energy = unit_photons * u.erg / u.photon
+
+    _assert_close(a.backproject(integrated, unit=unit_photons).outputs, photons)
+    _assert_close(
+        a.backproject(integrated, unit=unit_energy).outputs,
+        (photons * a._energy_per_photon).to(unit_energy),
+    )
+
+
+def test_optika_operators_lines() -> None:
+    """
+    The operators of a scene whose ions emit lines of their own give the
+    images and the backprojections of the methods of the instrument, with a
+    variance-to-mean ratio of the sensor for each line, and blend the
+    backprojections of the lines of an ion as the methods do.
+    """
+    a = _instrument_optika_tied()
+    operators = a._operators()
+
+    assert operators is not None
+    assert operators.shape_line == dict(line=3)
+    assert operators.shape_scene["ion"] == 2
+    assert operators.vmr.shape[~0] == 3
+    assert np.allclose(a._blend.ndarray, operators.blend, rtol=1e-12)
+    assert np.allclose(operators.blend, _blend_expected(_flux_lines(a)), rtol=1e-12)
+
+    # the lines of the second ion do not reach the sensors alike, so their
+    # weights are not the shares of their ratios
+    assert not np.allclose(operators.blend[1:], [2 / 3, 1 / 3], rtol=1e-3)
+
+    shape_scene = operators.shape_scene
+    shape_images = operators.shape_images
+    shape_voxels = operators.shape_channel | shape_scene
+
+    rng = np.random.default_rng(0)
+    scene = rng.uniform(1, 2, size=tuple(shape_scene.values()))
+
+    expected = a.image(
+        scene=na.ScalarArray(scene << operators.unit_scene, axes=tuple(shape_scene)),
+        noise=False,
+        uncertainty=True,
+    ).outputs
+    nominal = expected.nominal.ndarray_aligned(tuple(shape_images))
+    nominal = nominal.to_value(operators.unit_images)
+    variance_expected = np.square(expected.width)
+    variance_expected = variance_expected.ndarray_aligned(tuple(shape_images))
+    variance_expected = variance_expected.to_value(operators.unit_images**2)
+
+    images, variance = operators.image(scene[..., np.newaxis])
+    images = images[..., 0]
+    variance = variance[..., 0]
+
+    assert images.sum() > 0
+    assert np.allclose(images, nominal, rtol=1e-10, atol=1e-10 * nominal.max())
+
+    lit = nominal > 1e-3 * nominal.max()
+    error = np.abs(variance[lit] / variance_expected[lit] - 1)
+
+    assert error.max() < a._tolerance_vmr
+
+    expected = a.backproject(
+        image=na.ScalarArray(images << operators.unit_images, axes=tuple(shape_images)),
+    ).outputs
+    expected = expected.ndarray_aligned(tuple(shape_voxels))
+    expected = expected.to_value(operators.unit_scene)
+
+    result = operators.backproject(images[..., np.newaxis])
+    result = (result * operators.scale_backproject_scene)[..., 0]
+
+    assert result.sum() > 0
+    assert np.allclose(result, expected, rtol=1e-10, atol=1e-10 * expected.max())
+
+
+@pytest.mark.parametrize(
+    argnames="kwargs,error,match",
+    argvalues=[
+        (dict(wavelength_line=None), ValueError, "are given by `axis_line`"),
+        (dict(axis_ion=None), ValueError, "`axis_ion` is not given"),
+        (
+            dict(
+                coordinates_scene=instrument_tied.coordinates_scene.spectral_positional
+            ),
+            TypeError,
+            "should be a grid of velocities",
+        ),
+        (
+            dict(wavelength_line=[171.0, 171.3, 171.6] * u.AA),
+            TypeError,
+            "`wavelength_line` should be a named array",
+        ),
+        (
+            dict(wavelength_line=na.ScalarArray([1, 2, 3] * u.s, axes="line")),
+            TypeError,
+            "in units of length",
+        ),
+        (
+            dict(ratio_line=instrument_tied.ratio_line * u.cm),
+            TypeError,
+            "should be dimensionless",
+        ),
+        (
+            dict(
+                wavelength_line=na.ScalarArray(
+                    ndarray=[[171.0, 171.3, 171.6]] * u.AA,
+                    axes=("other", "line"),
+                )
+            ),
+            ValueError,
+            "`wavelength_line` should have the axes",
+        ),
+        (
+            dict(ratio_line=na.ScalarArray(np.eye(3), axes=("ion", "line"))),
+            ValueError,
+            "should have 2 elements along 'ion'",
+        ),
+        (
+            dict(ratio_line=-instrument_tied.ratio_line),
+            ValueError,
+            "nowhere negative",
+        ),
+        (
+            dict(ratio_line=instrument_tied.ratio_line * np.nan),
+            ValueError,
+            "nowhere negative",
+        ),
+        (
+            dict(ratio_line=_ratio_tied([[1, 1, 0], [0, 1, 0.5]])),
+            ValueError,
+            "line 1 of `ratio_line` has 2 such ions",
+        ),
+        (
+            dict(ratio_line=_ratio_tied([[1, 0, 0], [0, 1, 0]])),
+            ValueError,
+            "line 2 of `ratio_line` has 0 such ions",
+        ),
+        (
+            dict(ratio_line=_ratio_tied([[1, 1, 0.5], [0, 0, 0]])),
+            ValueError,
+            "ion 1 has no ratio",
+        ),
+    ],
+)
+def test_lines_invalid(kwargs: dict, error: type, match: str) -> None:
+    """
+    Lines which cannot be imaged are refused, by every method which treats
+    them, with an error which says why.
+    """
+    a = dataclasses.replace(instrument_tied, **kwargs)
+
+    with pytest.raises(error, match=match):
+        a._lines
+    with pytest.raises(error, match=match):
+        a._operators()

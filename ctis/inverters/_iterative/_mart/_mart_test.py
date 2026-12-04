@@ -15,7 +15,8 @@ from ctis.instruments._operators import Operators
 from ctis.instruments._instruments_test import (
     _count_checks,
     _instrument_optika,
-    _instrument_optika_lines,
+    _instrument_optika_ions,
+    _instrument_optika_tied,
     _MaterialPhotons,
 )
 from .._iterative_test import AbstractTestAbstractIterativeInverter
@@ -1667,7 +1668,7 @@ def test__call__optika(kwargs: dict, guessed: bool) -> None:
         (
             dict(
                 material=optika.sensors.materials.e2v_ccd97(),
-                lines=[0, 60] * u.nm,
+                ions=[0, 60] * u.nm,
             ),
             unit_radiance,
             True,
@@ -1675,7 +1676,7 @@ def test__call__optika(kwargs: dict, guessed: bool) -> None:
     ],
     ids=[
         "one band, in the unit of the matrices times an energy",
-        "two lines, in another unit of energy, every solution",
+        "two ions, in another unit of energy, every solution",
     ],
 )
 def test__call__optika_energy(
@@ -1943,23 +1944,23 @@ def _instrument_lines() -> ctis.instruments.IdealInstrument:
     The instrument with a scene of two spectral lines, which overlap on its
     sensors and each have a quantum yield of their own.
     """
-    wavelength_lines = na.ScalarArray([171.0, 171.05] * u.AA, axes="line")
-    wavelength_lines = wavelength_lines * (1 + velocity / astropy.constants.c)
-    wavelength_lines = wavelength_lines.to(u.AA)
+    wavelength_ions = na.ScalarArray([171.0, 171.05] * u.AA, axes="ion")
+    wavelength_ions = wavelength_ions * (1 + velocity / astropy.constants.c)
+    wavelength_ions = wavelength_ions.to(u.AA)
 
-    quantum_yield = na.ScalarArray(np.array([3.75, 2.99]), axes="line")
+    quantum_yield = na.ScalarArray(np.array([3.75, 2.99]), axes="ion")
 
     return dataclasses.replace(
         instrument,
         coordinates_scene=na.SpectralPositionalVectorArray(
-            wavelength=wavelength_lines,
+            wavelength=wavelength_ions,
             position=position_scene,
         ),
         coordinates_sensor=na.SpectralPositionalVectorArray(
-            wavelength=wavelength_lines,
+            wavelength=wavelength_ions,
             position=position_sensor,
         ),
-        axis_line="line",
+        axis_ion="ion",
         quantum_yield=quantum_yield * u.electron / u.photon,
     )
 
@@ -1971,7 +1972,7 @@ def _scene_lines() -> na.ScalarArray:
             scene.outputs,
             scene.outputs[dict(wavelength=slice(None, None, -1))] / 2,
         ],
-        axis="line",
+        axis="ion",
     )
 
 
@@ -1981,14 +1982,14 @@ def test__call__lines() -> None:
     the result of the iteration on the methods of the instrument, and the
     solution has the axis of the lines.
     """
-    instrument_lines = _instrument_lines()
+    instrument_ions = _instrument_lines()
     scene_lines = _scene_lines()
-    images_lines = instrument_lines.image(scene_lines, noise=False)
+    images_lines = instrument_ions.image(scene_lines, noise=False)
 
     assert images_lines.outputs.shape == images.outputs.shape
 
     a = ctis.inverters.MartInverter(
-        instrument=instrument_lines,
+        instrument=instrument_ions,
         num_iteration=6,
         threshold_convergence=-np.inf,
     )
@@ -2006,16 +2007,98 @@ def test__call__lines() -> None:
     _assert_same(result, expected)
 
 
+def _instrument_tied() -> ctis.instruments.IdealInstrument:
+    """
+    The instrument with a scene of two ions on a grid of velocities, the
+    second of which emits two spectral lines, the second of them with half
+    the photons of the first, each line with a quantum yield of its own.
+    """
+    rest = na.ScalarArray([171.0, 171.05] * u.AA, axes="ion")
+
+    return dataclasses.replace(
+        instrument,
+        coordinates_scene=na.DopplerPositionalVectorArray.from_velocity(
+            velocity=velocity,
+            wavelength_rest=rest,
+            position=position_scene,
+        ),
+        coordinates_sensor=na.DopplerPositionalVectorArray.from_velocity(
+            velocity=velocity,
+            wavelength_rest=rest,
+            position=position_sensor,
+        ),
+        axis_ion="ion",
+        axis_line="line",
+        wavelength_line=na.ScalarArray([171.0, 171.05, 171.1] * u.AA, axes="line"),
+        ratio_line=na.ScalarArray(
+            ndarray=np.array([[1, 0, 0], [0, 1, 0.5]]),
+            axes=("ion", "line"),
+        ),
+        quantum_yield=na.ScalarArray(np.array([3.75, 2.99, 3.2]), axes="line")
+        * u.electron
+        / u.photon,
+    )
+
+
+@pytest.mark.parametrize("kind", ["ideal", "optika"])
+def test__call__lines_of_ions(kind: str) -> None:
+    """
+    A scene whose ions emit lines of their own is reconstructed on the
+    matrices with the result of the iteration on the methods of the
+    instrument, and the solution has the axis of the ions, not that of the
+    lines.
+    On a sensor whose variance-to-mean ratio changes across a line, which
+    the matrices take one ratio for, the merit is within the tolerance of
+    that ratio, and the solution, which does not depend on it, is the same.
+    """
+    if kind == "ideal":
+        instrument_kind = _instrument_tied()
+        images_kind = instrument_kind.image(_scene_lines(), noise=False)
+    else:
+        instrument_kind = _instrument_optika_tied()
+        images_kind = _images_optika(instrument_kind)
+
+    a = ctis.inverters.MartInverter(
+        instrument=instrument_kind,
+        num_iteration=6,
+        threshold_convergence=-np.inf,
+    )
+
+    assert _uses_operators(a, images_kind)
+
+    with pytest.warns(UserWarning, match="Max number of iterations"):
+        result = a(images_kind)
+    with pytest.warns(UserWarning, match="Max number of iterations"):
+        expected = _reference(a, images_kind)
+
+    shape = result.solution.outputs.shape
+    assert shape["ion"] == 2
+    assert "line" not in shape
+
+    if kind == "ideal":
+        _assert_same(result, expected)
+        return
+
+    assert result.num_iteration == expected.num_iteration == 6
+    _assert_close(result.solution.outputs, expected.solution.outputs)
+
+    ratio = result.mean_chi_squared / expected.mean_chi_squared
+    error = np.abs(na.value(ratio).ndarray - 1)
+
+    assert error.max() < instrument_kind._tolerance_vmr
+    assert error.max() > 1e-8
+
+
 def test__call__lines_frames() -> None:
     """
     Frames of a scene of several spectral lines are reconstructed together,
     each as it would be alone, bit for bit, in single precision too.
     """
-    instrument_lines = _instrument_lines()
+    instrument_ions = _instrument_lines()
     scene_lines = _scene_lines() + _scene_lines().max() / 100
     brightness = na.ScalarArray(np.array([0.5, 2.0]), axes="time")
 
-    values = instrument_lines.image(scene_lines * brightness, noise=False).outputs
+    values = instrument_ions.image(scene_lines * brightness, noise=False).outputs
     rng = np.random.default_rng(0)
     values = values.replace(ndarray=rng.poisson(values.ndarray.value) * u.electron)
     images_frames = na.FunctionArray(inputs=images.inputs, outputs=values)
@@ -2024,7 +2107,7 @@ def test__call__lines_frames() -> None:
 
     for dtype in (np.float64, np.float32):
         a = ctis.inverters.MartInverter(
-            instrument=instrument_lines,
+            instrument=instrument_ions,
             threshold_convergence=1e-2,
             dtype=dtype,
         )
@@ -2049,13 +2132,13 @@ def test__call__optika_lines() -> None:
     it has the axis of the lines, and the merit is within the tolerance of
     its own.
     """
-    instrument_lines = _instrument_optika_lines()
+    instrument_ions = _instrument_optika_ions()
     a = ctis.inverters.MartInverter(
-        instrument=instrument_lines,
+        instrument=instrument_ions,
         num_iteration=4,
         threshold_convergence=-np.inf,
     )
-    images_lines = _images_optika(instrument_lines)
+    images_lines = _images_optika(instrument_ions)
 
     assert _uses_operators(a, images_lines)
 
@@ -2065,14 +2148,14 @@ def test__call__optika_lines() -> None:
     with pytest.warns(UserWarning, match="Max number of iterations"):
         expected = _reference(a, images_lines)
 
-    assert result.solution.outputs.shape["line"] == 2
+    assert result.solution.outputs.shape["ion"] == 2
     assert result.num_iteration == expected.num_iteration == 4
     _assert_close(result.solution.outputs, expected.solution.outputs)
 
     ratio = result.mean_chi_squared / expected.mean_chi_squared
     error = np.abs(na.value(ratio).ndarray - 1)
 
-    assert error.max() < instrument_lines._tolerance_vmr
+    assert error.max() < instrument_ions._tolerance_vmr
     assert error.max() > 1e-8
 
 

@@ -293,6 +293,96 @@ def piece(
     return result, start
 
 
+def add_flux(
+    flux: np.ndarray,
+    weights: tuple[na.AbstractScalarArray, dict[str, int], dict[str, int]],
+    index: dict[str, slice],
+    axis_line: str,
+) -> None:
+    """
+    Add what each spectral line of a block of weights brings to the sensors,
+    the sum of its entries over every channel, wavelength, voxel and pixel,
+    to the element of `flux` for the line.
+
+    Parameters
+    ----------
+    flux
+        The sum for each line of the instrument so far, which is added to in
+        place.
+    weights
+        The weights of the block, with the shapes of the grids they were
+        computed for.
+    index
+        The elements of the weights which the block holds, see
+        :func:`piece`.
+    axis_line
+        The axis of the spectral lines.
+    """
+    array, _, _ = weights
+
+    start = 0
+    if axis_line in index:
+        start = range(flux.size)[index[axis_line]].start
+
+    num = array.shape.get(axis_line, 1)
+    for k in range(num):
+        element = array[{axis_line: k}] if axis_line in array.shape else array
+
+        # one element of the weights is the triple itself, which is not
+        # flattened along with the others
+        elements = element.ndarray
+        if isinstance(elements, np.ndarray):
+            elements = np.ravel(elements)
+        else:
+            elements = [elements]
+
+        total = 0.0
+        for _, _, values in elements:
+            if getattr(values, "unit", None) is not None:
+                values = values.to_value(u.dimensionless_unscaled)
+            total += float(np.sum(values))
+        flux[start + k] += total
+
+
+def blend_lines(
+    flux: np.ndarray,
+    index_ion: np.ndarray,
+    ratio: np.ndarray,
+) -> np.ndarray:
+    r"""
+    The weight of each spectral line in the backprojection of its ion, see
+    :attr:`Operators.blend`: its share of the photons of the ion which reach
+    the sensors, :math:`\alpha_l = r_l \Phi_l / \sum_m r_m \Phi_m`.
+
+    An ion none of whose lines reach the sensors gives each line its share
+    of the ratios instead.
+
+    Parameters
+    ----------
+    flux
+        What each line brings to the sensors, :math:`\Phi_l`, see
+        :func:`add_flux`.
+    index_ion
+        The ion which emits each line.
+    ratio
+        The photons which each line emits for each photon of its ion,
+        :math:`r_l`.
+    """
+    num_ion = int(np.max(index_ion)) + 1
+
+    weight = ratio * flux
+    total = np.zeros(num_ion)
+    np.add.at(total, index_ion, weight)
+    total_ratio = np.zeros(num_ion)
+    np.add.at(total_ratio, index_ion, ratio)
+
+    total = total[index_ion]
+    reached = total > 0
+    shares = weight / np.where(reached, total, 1)
+
+    return np.where(reached, shares, ratio / total_ratio[index_ion])
+
+
 def unit_weights(
     weights: tuple[na.AbstractScalarArray, dict[str, int], dict[str, int]],
 ) -> None | u.UnitBase:
@@ -356,6 +446,7 @@ def dimensionless(
 def _multiply(
     scene: np.ndarray,
     scale: np.ndarray,
+    rows: np.ndarray,
     result: np.ndarray,
 ) -> None:
     """
@@ -371,22 +462,28 @@ def _multiply(
         positions and one for the frames.
     scale
         The factors, an array with an axis for the channels followed by
-        those of a scene, which need not be contiguous: a factor which
-        does not vary along an axis can be broadcast along it.
+        those of `result` without the frames, which need not be contiguous:
+        a factor which does not vary along an axis can be broadcast along it.
+    rows
+        For each element of `result` along its wavelengths, the element of
+        `scene` which it is the product of, along the wavelengths of the
+        scene, which can repeat.
     result
-        An array with an axis for the channels followed by those of `scene`,
-        which is overwritten with the products.
+        An array with an axis for the channels, one for the wavelengths, two
+        for the positions and one for the frames, which is overwritten with
+        the products.
     """
     num_channel, num_wavelength, num_x, num_y, num_frame = result.shape
 
     for k in numba.prange(num_channel * num_wavelength):
         c = k // num_wavelength
         w = k % num_wavelength
+        row = rows[w]
         for x in range(num_x):
             for y in range(num_y):
                 factor = scale[c, w, x, y]
                 for f in range(num_frame):
-                    result[c, w, x, y, f] = scene[w, x, y, f] * factor
+                    result[c, w, x, y, f] = scene[row, x, y, f] * factor
 
 
 @numba.njit(cache=True, parallel=True)
@@ -576,6 +673,9 @@ class Operators:
     of the forward model keeps what each line brings to a pixel apart, so
     that each line can have a gain and a variance-to-mean ratio of its own,
     which are applied as the lines are summed into the images.
+    A line is an ion of the scene, or one of the lines which an ion emits,
+    see :attr:`index_line`: a scene has a voxel for each ion, and the
+    matrices for each line.
 
     If the instrument does not model every pixel of its sensor, see
     :attr:`where`, the images of the others are zero, with no noise, and the
@@ -611,17 +711,22 @@ class Operators:
 
     scale: np.ndarray
     """
-    The photons leaving each voxel toward each channel for every unit of the
-    scene there, which broadcasts against the channels, the scene and the
-    frames.
+    The photons leaving each voxel of each line toward each channel for every
+    unit of the scene of its ion there, before the :attr:`ratio` of the line,
+    which broadcasts against the channels, the voxels of the lines and the
+    frames: what :attr:`forward` takes.
     """
 
     scale_backproject: np.ndarray
     """
-    The factor, for each channel and each voxel, between what :meth:`backproject`
-    returns and the backprojection of the instrument in units of
-    :attr:`unit_scene`, which broadcasts against the channels, the scene and
-    the frames.
+    The factor, for each channel and each voxel of each line, between the
+    backprojection of that line alone and the backprojection of the
+    instrument in units of :attr:`unit_scene`, as if the line were the whole
+    of its ion, which broadcasts against the channels, the voxels of the
+    lines and the frames.
+
+    That of each voxel of the scene, which :meth:`backproject` is divided
+    by, is :attr:`scale_backproject_scene`.
     """
 
     gain: np.ndarray
@@ -651,9 +756,9 @@ class Operators:
 
     shape_scene: dict[str, int]
     """
-    The axes of a scene and their lengths: the axis of the spectral lines,
-    if the scene has several, followed by the wavelength axis and the two
-    spatial axes.
+    The axes of a scene and their lengths: the axis of the ions, if the
+    scene has several, followed by the wavelength axis and the two spatial
+    axes.
     """
 
     shape_sensor: dict[str, int]
@@ -667,7 +772,8 @@ class Operators:
 
     shape_line: dict[str, int] = dataclasses.field(default_factory=dict)
     """
-    The axis of the spectral lines of a scene and its length, or an empty
+    The axis of the spectral lines of the matrices and its length, which is
+    that of the ions of a scene if each ion is one line, or an empty
     dictionary if the scene is one band of wavelengths.
     """
 
@@ -700,6 +806,46 @@ class Operators:
     The images of every other pixel are zero, and so is the variance of
     their noise, and :meth:`backproject` takes nothing from them, whatever
     they hold.
+    """
+
+    index_line: None | np.ndarray = None
+    """
+    The ion of the scene which emits each spectral line of :attr:`forward`,
+    as its index along the axis of the ions, or :obj:`None` if each ion is
+    one line.
+
+    The matrices keep the lines apart, as the voxels of :attr:`forward`
+    and of :attr:`backward`, so that each line can have a gain and a
+    variance-to-mean ratio of its own, while a scene has a voxel for each
+    ion: what leaves the voxels of a line is the scene of its ion, and the
+    backprojection of an ion blends those of its lines, see
+    :attr:`blend`.
+    """
+
+    ratio: None | np.ndarray = None
+    """
+    The photons which each spectral line emits for each photon of the scene
+    of its ion, or :obj:`None` for one, as an array with an element for
+    each line.
+
+    :attr:`scale` does not include it: it is applied on top, so that the
+    factors around the matrices can be computed again without it.
+    """
+
+    blend: None | np.ndarray = None
+    r"""
+    The weight of each spectral line in the backprojection of its ion, or
+    :obj:`None` for one, as an array with an element for each line.
+
+    It is the share of the photons of the ion which the line brings to the
+    sensors, :math:`\alpha_l = r_l \Phi_l / \sum_m r_m \Phi_m`, summed over
+    the lines :math:`m` of the ion, where :math:`r_l` is the :attr:`ratio`
+    of the line and :math:`\Phi_l` the sum of the entries of :attr:`forward`
+    for the line before any factor is applied: every channel, wavelength,
+    voxel and pixel.
+    The backprojection of the ion is the sum of those of its lines, each
+    times its weight, before the factors which turn the signal of a pixel
+    into photons are applied.
     """
 
     unit_energy: ClassVar[u.UnitBase] = u.erg / u.photon
@@ -735,12 +881,26 @@ class Operators:
     compiled code takes it.
     """
 
+    _rows: np.ndarray = dataclasses.field(init=False, repr=False)
+    """
+    For each line and each wavelength of the voxels of :attr:`forward`, in
+    order, the index of the ion and the wavelength of the voxel of a scene
+    which it comes from, with the ions and the wavelengths merged into one
+    axis, as the compiled code takes it.
+    """
+
+    _scale_backproject_scene: np.ndarray = dataclasses.field(init=False, repr=False)
+    """:attr:`scale_backproject_scene`, computed once."""
+
     def __post_init__(self) -> None:
 
         num_axis_channel = len(self.shape_channel)
         shape_channel = self.forward.shape_input[:num_axis_channel]
         shape_spectral = self.forward.shape_input[num_axis_channel:~1]
         shape_xy = self.forward.shape_input[~1:]
+        num_wavelength = shape_spectral[~0]
+
+        self._check_lines()
 
         # the channels are merged into one axis, and the lines and the
         # wavelengths into another, before the factor is broadcast along
@@ -752,7 +912,24 @@ class Operators:
             (math.prod(shape_channel), math.prod(shape_spectral)) + shape_factor
         )
 
+        # the photons which each line emits for each photon of its ion
+        if self.ratio is not None:
+            ratio = np.repeat(np.asarray(self.ratio, dtype=scale.dtype), num_wavelength)
+            scale = scale * ratio.reshape((1, -1) + (1,) * len(shape_factor))
+
         self._scale = np.broadcast_to(scale, scale.shape[:2] + shape_xy)
+
+        # the voxel of the scene which each voxel of a line comes from
+        rows = np.arange(math.prod(shape_spectral))
+        if self.index_line is not None:
+            line, wavelength = np.divmod(rows, num_wavelength)
+            rows = np.asarray(self.index_line)[line] * num_wavelength + wavelength
+        self._rows = np.ascontiguousarray(rows, dtype=np.int64)
+
+        self._scale_backproject_scene = self._scale_backproject_ions(
+            shape_channel=shape_channel,
+            shape_spectral=shape_spectral,
+        )
 
         # the factors of each line, and the read noise of each pixel, as
         # the arrays which the compiled code takes
@@ -783,6 +960,103 @@ class Operators:
 
         self._variance_read = variance_read
         self._where = where
+
+    def _check_lines(self) -> None:
+        """
+        Raise an error if :attr:`index_line`, :attr:`ratio` or :attr:`blend`
+        does not have an element for each line, or if a line is given an ion
+        which a scene does not have.
+        """
+        num_line = self.num_line
+        num_ion = self.num_ion
+        for name in ("index_line", "ratio", "blend"):
+            value = getattr(self, name)
+            if value is not None and np.shape(value) != (num_line,):
+                raise ValueError(
+                    f"`{name}` should have an element for each of the {num_line} "
+                    f"lines, but its shape is {np.shape(value)}."
+                )
+        index = self.index_line
+        if index is None:
+            if num_line != num_ion:
+                raise ValueError(
+                    f"Without `index_line`, each ion is one line, but the scene "
+                    f"has {num_ion} ions and the matrices {num_line} lines."
+                )
+        elif np.any((index < 0) | (index >= num_ion)):
+            raise ValueError(
+                f"`index_line` gives each line one of the {num_ion} ions of a "
+                f"scene, but it is {index}."
+            )
+
+    def _scale_backproject_ions(
+        self,
+        shape_channel: tuple[int, ...],
+        shape_spectral: tuple[int, ...],
+    ) -> np.ndarray:
+        r"""
+        :attr:`scale_backproject_scene`, from :attr:`scale_backproject`.
+
+        If each ion is one line, the two are the same.
+        Otherwise the backprojection of an ion is
+        :math:`\sum_l \alpha_l B_l`, the sum of those of its lines, each
+        times its weight in :attr:`blend`, before the factor :math:`s_l` of
+        each line, :attr:`scale_backproject`, turns it into the scene.
+        A scene of :math:`P` photons in a voxel gives a line about
+        :math:`r_l P / s_l` there, which :math:`r_l` is the :attr:`ratio` of
+        the line, so the factor of the voxel of the ion is
+        :math:`1 / \sum_l \alpha_l r_l / s_l`, which gives the scene back.
+
+        Parameters
+        ----------
+        shape_channel
+            The lengths of the axes of the channels of :attr:`forward`.
+        shape_spectral
+            The lengths of the axes of the lines, if there are several, and of
+            the wavelengths of :attr:`forward`.
+        """
+        if self.index_line is None:
+            return self.scale_backproject
+
+        num_line = shape_spectral[0]
+        num_ion = self.num_ion
+
+        factor = self.scale_backproject[..., 0]
+        shape_factor = factor.shape[~1:]
+        factor = np.broadcast_to(factor, shape_channel + shape_spectral + shape_factor)
+        factor = factor.reshape((math.prod(shape_channel),) + factor.shape[~3:])
+
+        ratio = np.ones(num_line) if self.ratio is None else self.ratio
+        blend = np.ones(num_line) if self.blend is None else self.blend
+        weight = np.asarray(blend * ratio, dtype=np.float64)
+        weight = weight.reshape((1, -1) + (1,) * (factor.ndim - 2))
+
+        # summed over the lines of each ion
+        terms = weight / factor
+        sums = np.zeros((factor.shape[0], num_ion) + factor.shape[2:])
+        np.add.at(sums, (slice(None), np.asarray(self.index_line)), terms)
+
+        result = (1 / sums).astype(self.scale_backproject.dtype)
+        result = result.reshape(shape_channel + (num_ion,) + factor.shape[2:])
+
+        return result[..., np.newaxis]
+
+    @property
+    def scale_backproject_scene(self) -> np.ndarray:
+        """
+        The factor, for each channel and each voxel of the scene, between what
+        :meth:`backproject` returns and the backprojection of the instrument
+        in units of :attr:`unit_scene`, which broadcasts against the
+        channels, the scene and the frames.
+
+        It is :attr:`scale_backproject` if each ion is one line.
+        """
+        return self._scale_backproject_scene
+
+    @property
+    def num_ion(self) -> int:
+        """The number of ions of a scene, one if it is one band."""
+        return math.prod(list(self.shape_scene.values())[:~2])
 
     @property
     def where_pixel(self) -> np.ndarray:
@@ -867,6 +1141,7 @@ class Operators:
         _multiply(
             scene=scene.reshape((-1,) + scene.shape[~2:]),
             scale=self._scale,
+            rows=self._rows,
             result=buffer.reshape(self._scale.shape + (num_frame,)),
         )
 
@@ -995,18 +1270,21 @@ class Operators:
     def snr(self, scene: np.ndarray) -> np.ndarray:
         """
         The signal-to-noise ratio of every pixel of the scene of each frame,
-        as if that pixel were alone in the scene, for each spectral line.
+        as if that pixel were alone in the scene, for each ion.
 
         It is that of the images which the pixel would give if the rest of
         the scene were dark: the square of the signal of every pixel of the
         sensor over the variance of its noise, summed over the pixels of
         every channel which the light of that pixel of the scene lands on,
         and which the instrument models.
+        The lines of an ion which emits several are summed as if each landed
+        on pixels of its own, as lines far enough apart to be told from one
+        another do.
 
-        The result is a new array with the axis of the lines, if the scene
+        The result is a new array with the axis of the ions, if the scene
         has several, the two spatial axes of a scene and an axis for the
         frames.
-        It is not a number for a line of a pixel which has a voxel that is
+        It is not a number for an ion of a pixel which has a voxel that is
         not one.
 
         Parameters
@@ -1035,14 +1313,22 @@ class Operators:
             result=result,
         )
 
-        result = np.sqrt(result.sum(0))
+        result = result.sum(0)
 
-        shape = tuple(self.shape_line.values()) + shape_xy + (num_frame,)
-        result = result.reshape(shape)
+        # the lines of each ion
+        if self.index_line is not None:
+            squared = np.zeros((self.num_ion,) + result.shape[1:])
+            np.add.at(squared, np.asarray(self.index_line), result)
+            result = squared
+
+        result = np.sqrt(result)
+
+        shape_ion = tuple(self.shape_scene.values())[:~2]
+        result = result.reshape(shape_ion + shape_xy + (num_frame,))
 
         # the pass above skips what is not a number, which would leave a
         # pixel with such a voxel the ratio of its other voxels
-        axis_wavelength = len(self.shape_line)
+        axis_wavelength = len(shape_ion)
         result[np.isnan(scene).any(axis_wavelength)] = np.nan
 
         return result
@@ -1090,7 +1376,28 @@ class Operators:
             images = np.broadcast_to(images, shape_input + (num_frame,))
             images = np.ascontiguousarray(images)
 
-        return self._apply(self.backward, images)
+        result = self._apply(self.backward, images)
+
+        if self.index_line is None:
+            return result
+
+        # the backprojection of each ion, the sum of those of its lines, each
+        # times its weight
+        shape_channel = result.shape[:num_axis_channel]
+        shape_voxel = result.shape[num_axis_channel + 1 :]
+        result = result.reshape((math.prod(shape_channel), self.num_line) + shape_voxel)
+
+        blend = np.ones(self.num_line) if self.blend is None else self.blend
+        blend = np.asarray(blend, dtype=result.dtype)
+
+        combined = np.zeros(
+            (result.shape[0], self.num_ion) + shape_voxel,
+            dtype=result.dtype,
+        )
+        for line, ion in enumerate(self.index_line):
+            combined[:, ion] += blend[line] * result[:, line]
+
+        return combined.reshape(shape_channel + (self.num_ion,) + shape_voxel)
 
     @staticmethod
     def _apply(matrix: regridding.Regridder, values: np.ndarray) -> np.ndarray:
