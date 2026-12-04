@@ -11,7 +11,9 @@ import optika
 import regridding
 from ._operators import (
     Operators,
+    add_flux,
     aligned,
+    blend_lines,
     dimensionless,
     framed,
     frames,
@@ -33,6 +35,24 @@ ProjectionCallable = Callable[
     [na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray]],
     na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
 ]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Lines:
+    """
+    The spectral lines that the ions of the scene of an instrument emit, as
+    the instrument checks them from its fields, see
+    :attr:`AbstractInstrument._lines`.
+    """
+
+    index_ion: np.ndarray
+    """The index of the ion which emits each line, along the axis of the ions."""
+
+    ratio: np.ndarray
+    """The photons which each line emits for each photon of the scene of its ion."""
+
+    wavelength: na.AbstractScalar
+    """The rest wavelength of each line, along the axis of the lines."""
 
 
 def _incomplete(a: Any) -> bool:
@@ -444,18 +464,53 @@ class AbstractInstrument(
 
     @property
     @abc.abstractmethod
-    def axis_line(self) -> None | str:
+    def axis_ion(self) -> None | str:
         """
         The logical axis of :attr:`coordinates_scene` and
-        :attr:`coordinates_sensor` which separates the spectral lines of the
-        scene, or :obj:`None` if the scene is one band of wavelengths.
+        :attr:`coordinates_sensor` which separates the ions of the scene, or
+        :obj:`None` if the scene is one band of wavelengths.
 
-        Each line has its own wavelengths along :attr:`axis_wavelength`, the
-        same number for every line, and all the lines are imaged onto the
+        Each ion has its own wavelengths along :attr:`axis_wavelength`, the
+        same number for every ion, and all the ions are imaged onto the
         same sensors.
         An image which is integrated along wavelength is therefore summed
-        over the lines too, and the backprojection of one is spread over the
-        wavelengths of every line.
+        over the ions too, and the backprojection of one is spread over the
+        wavelengths of every ion.
+        """
+
+    @property
+    @abc.abstractmethod
+    def axis_line(self) -> None | str:
+        """
+        The logical axis of :attr:`wavelength_line` and :attr:`ratio_line`
+        which separates the spectral lines that the ions of the scene emit,
+        or :obj:`None` if each ion is one line, at the wavelengths of the
+        scene.
+        """
+
+    @property
+    @abc.abstractmethod
+    def wavelength_line(self) -> None | u.Quantity | na.AbstractScalar:
+        """
+        The rest wavelength of each spectral line that the ions of the scene
+        emit, along :attr:`axis_line`, or :obj:`None` if each ion is one
+        line, at the wavelengths of the scene.
+
+        The wavelengths of a line are its rest wavelength shifted by the
+        velocities of its ion, so a scene whose ions emit lines is given on a
+        grid of velocities, as a
+        :class:`~named_arrays.AbstractDopplerPositionalVectorArray`.
+        """
+
+    @property
+    @abc.abstractmethod
+    def ratio_line(self) -> None | na.AbstractScalar:
+        """
+        The photons which each spectral line emits for each photon of the
+        scene of each ion, with the axes :attr:`axis_ion` and
+        :attr:`axis_line`, or :obj:`None` if each ion is one line.
+
+        A line belongs to the one ion for which its ratio is not zero.
         """
 
     @property
@@ -524,18 +579,18 @@ class AbstractInstrument(
         return tuple(axis_channel)
 
     @property
-    def _shape_line(self) -> dict[str, int]:
+    def _shape_ion(self) -> dict[str, int]:
         """
-        The axis of the spectral lines of the scene and its length, or an
-        empty dictionary if the scene is one band of wavelengths.
+        The axis of the ions of the scene and its length, or an empty
+        dictionary if the scene is one band of wavelengths.
 
-        Every method which treats the lines of a scene reads this, so an
-        instrument whose :attr:`axis_line` is not an axis of the wavelengths
+        Every method which treats the ions of a scene reads this, so an
+        instrument whose :attr:`axis_ion` is not an axis of the wavelengths
         of its scene, or of those of its sensor, raises the same error from
         each of them.
         """
-        axis_line = self.axis_line
-        if axis_line is None:
+        axis_ion = self.axis_ion
+        if axis_ion is None:
             return dict()
 
         shape = na.shape(self.coordinates_scene.wavelength)
@@ -545,19 +600,279 @@ class AbstractInstrument(
             ("coordinates_scene", shape),
             ("coordinates_sensor", shape_sensor),
         ):
-            if axis_line not in axes:
+            if axis_ion not in axes:
                 raise ValueError(
-                    f"`axis_line` is {axis_line!r}, which is not an axis of the "
+                    f"`axis_ion` is {axis_ion!r}, which is not an axis of the "
                     f"wavelengths of `{name}`, whose axes are {tuple(axes)}."
                 )
 
-        return {axis_line: shape[axis_line]}
+        return {axis_ion: shape[axis_ion]}
+
+    @property
+    def _lines(self) -> None | _Lines:
+        """
+        The spectral lines that the ions of the scene emit, as given by
+        :attr:`axis_line`, :attr:`wavelength_line` and :attr:`ratio_line`,
+        once they are checked, or :obj:`None` if each ion is one line.
+
+        Every method which treats the lines reads this, so lines which cannot
+        be imaged raise the same error from each of them.
+
+        Raises
+        ------
+        TypeError
+            If the scene is not given on a grid of velocities, or if the
+            wavelengths or the ratios are not named arrays in the units
+            they should be in.
+        ValueError
+            If only some of the three fields are given, if the scene has no
+            axis of ions, or if the wavelengths or the ratios do not describe
+            lines which each belong to one ion, with no ion left without a
+            line.
+        """
+        axis_line = self.axis_line
+        wavelength = self.wavelength_line
+        ratio = self.ratio_line
+
+        given = dict(
+            axis_line=axis_line,
+            wavelength_line=wavelength,
+            ratio_line=ratio,
+        )
+        if all(value is None for value in given.values()):
+            return None
+        missing = [f"`{name}`" for name, value in given.items() if value is None]
+        if missing:
+            raise ValueError(
+                f"The spectral lines of the ions are given by `axis_line`, "
+                f"`wavelength_line` and `ratio_line` together, but "
+                f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
+                f"not given."
+            )
+
+        axis_ion = self.axis_ion
+        if axis_ion is None:
+            raise ValueError(
+                "The spectral lines are emitted by the ions of the scene, but "
+                "`axis_ion` is not given."
+            )
+        shape_ion = self._shape_ion
+
+        coordinates = self.coordinates_scene
+        if not isinstance(coordinates, na.AbstractDopplerPositionalVectorArray):
+            raise TypeError(
+                f"The wavelengths of a spectral line are its rest wavelength "
+                f"shifted by the velocities of its ion, so `coordinates_scene` "
+                f"should be a grid of velocities, a "
+                f"`named_arrays.AbstractDopplerPositionalVectorArray`, but it "
+                f"is a `{type(coordinates).__name__}`."
+            )
+
+        for name, value in (("wavelength_line", wavelength), ("ratio_line", ratio)):
+            if not isinstance(value, na.AbstractScalar):
+                raise TypeError(
+                    f"`{name}` should be a named array, whose axes say which "
+                    f"line and ion each element is for, but it is a "
+                    f"`{type(value).__name__}`."
+                )
+
+        wavelength = wavelength.explicit
+        ratio = ratio.explicit
+
+        unit_wavelength = na.unit_normalized(wavelength)
+        if not unit_wavelength.is_equivalent(u.AA):
+            raise TypeError(
+                f"`wavelength_line` should be in units of length, but it is in "
+                f"units of {unit_wavelength}."
+            )
+        unit_ratio = na.unit_normalized(ratio)
+        if not unit_ratio.is_equivalent(u.dimensionless_unscaled):
+            raise TypeError(
+                f"`ratio_line` should be dimensionless, but it is in units of "
+                f"{unit_ratio}."
+            )
+
+        shape_wavelength = na.shape(wavelength)
+        shape_ratio = na.shape(ratio)
+        axes = {
+            "wavelength_line": (shape_wavelength, (axis_line,)),
+            "ratio_line": (shape_ratio, (axis_ion, axis_line)),
+        }
+        for name, (shape, axes_expected) in axes.items():
+            if set(shape) != set(axes_expected):
+                raise ValueError(
+                    f"`{name}` should have the axes {axes_expected}, but its "
+                    f"axes are {tuple(shape)}."
+                )
+
+        num_line = shape_wavelength[axis_line]
+        num_ion = shape_ion[axis_ion]
+        lengths = {axis_ion: num_ion, axis_line: num_line}
+        if shape_ratio != shape_ratio | lengths:
+            raise ValueError(
+                f"`ratio_line` should have {num_ion} elements along "
+                f"{axis_ion!r}, one for each ion of the scene, and {num_line} "
+                f"along {axis_line!r}, one for each line of `wavelength_line`, "
+                f"but its shape is {shape_ratio}."
+            )
+
+        values_wavelength = wavelength.ndarray.to_value(u.AA)
+        if not np.all(np.isfinite(values_wavelength) & (values_wavelength > 0)):
+            raise ValueError("`wavelength_line` should be finite and positive.")
+
+        values = ratio.ndarray_aligned((axis_ion, axis_line))
+        values = u.Quantity(values, u.dimensionless_unscaled).value
+        if not np.all(np.isfinite(values) & (values >= 0)):
+            raise ValueError("`ratio_line` should be finite, and nowhere negative.")
+
+        # each line belongs to the one ion which it has a ratio for, and
+        # every ion emits at least one line
+        emits = values > 0
+        count = emits.sum(axis=0)
+        for line, num in enumerate(count):
+            if num != 1:
+                raise ValueError(
+                    f"Each spectral line belongs to the one ion for which its "
+                    f"ratio is not zero, but line {line} of `ratio_line` has "
+                    f"{num} such ions."
+                )
+        silent = np.flatnonzero(~emits.any(axis=1))
+        if silent.size:
+            raise ValueError(
+                f"Every ion of the scene emits at least one spectral line, but "
+                f"ion {silent[0]} has no ratio which is not zero in `ratio_line`."
+            )
+
+        index_ion = np.argmax(emits, axis=0)
+
+        return _Lines(
+            index_ion=index_ion,
+            ratio=values[index_ion, np.arange(num_line)],
+            wavelength=wavelength,
+        )
+
+    @property
+    def _shape_line(self) -> dict[str, int]:
+        """
+        The axis of the spectral lines which the instrument images, and its
+        length, or an empty dictionary if the scene is one band of
+        wavelengths.
+
+        It is :attr:`axis_line` if the ions of the scene emit lines of their
+        own, and otherwise :attr:`axis_ion`, since each ion is then one line.
+        """
+        lines = self._lines
+        if lines is None:
+            return self._shape_ion
+        return {self.axis_line: lines.index_ion.size}
+
+    def _per_line(self, a: Any) -> Any:
+        """
+        An array along the ions of the scene given to each of the spectral
+        lines that they emit: the element of its ion for each line, which
+        replaces the axis of the ions with that of the lines.
+
+        An array which does not vary along the ions, and every array if each
+        ion is one line, is returned as it is.
+
+        Parameters
+        ----------
+        a
+            The array, which can have the axis of the ions.
+        """
+        lines = self._lines
+        if lines is None or self.axis_ion not in na.shape(a):
+            return a
+        index = na.ScalarArray(lines.index_ion, axes=self.axis_line)
+        return a[{self.axis_ion: index}]
+
+    def _per_ion(self, a: Any, weights: Any) -> Any:
+        """
+        An array along the spectral lines summed over the lines of each ion,
+        each weighted, which replaces the axis of the lines with that of the
+        ions.
+
+        If each ion is one line, the array is returned as it is.
+
+        Parameters
+        ----------
+        a
+            The array, which has the axis of the lines.
+        weights
+            The weight of each line, along the axis of the lines, or one
+            weight for every line.
+        """
+        lines = self._lines
+        if lines is None:
+            return a
+        axis_line = self.axis_line
+        result = []
+        for ion in range(self._shape_ion[self.axis_ion]):
+            index = np.flatnonzero(lines.index_ion == ion)
+            index = na.ScalarArray(index, axes=axis_line)
+            weight = weights
+            if axis_line in na.shape(weights):
+                weight = weights[{axis_line: index}]
+            weighted = a[{axis_line: index}] * weight
+            result.append(weighted.sum(axis_line))
+        return na.stack(result, axis=self.axis_ion)
+
+    @property
+    def _ratio_lines(self) -> float | na.AbstractScalar:
+        """
+        The photons which each spectral line emits for each photon of the
+        scene of its ion, along the axis of the lines, or one if each ion is
+        one line.
+        """
+        lines = self._lines
+        if lines is None:
+            return 1
+        return na.ScalarArray(lines.ratio, axes=self.axis_line)
+
+    @property
+    def _coordinates_lines(self) -> na.AbstractSpectralPositionalVectorArray:
+        """
+        The coordinates of the voxels of each spectral line: the rest
+        wavelength of the line, shifted by each velocity of the scene of its
+        ion, and the positions of that scene.
+
+        If each ion is one line, these are :attr:`coordinates_scene`.
+        """
+        lines = self._lines
+        coordinates = self.coordinates_scene
+        if lines is None:
+            return coordinates
+
+        velocity = self._per_line(coordinates.velocity)
+        shift = 1 + velocity / astropy.constants.c
+        wavelength = shift.to(u.dimensionless_unscaled) * lines.wavelength
+
+        return na.SpectralPositionalVectorArray(
+            wavelength=wavelength,
+            position=self._per_line(coordinates.position),
+        )
+
+    @property
+    def _coordinates_sensor_lines(self) -> na.AbstractSpectralPositionalVectorArray:
+        """
+        The coordinates of the pixels of the sensor for each spectral line:
+        those of :attr:`coordinates_sensor`, at the wavelengths of the line.
+
+        If each ion is one line, these are :attr:`coordinates_sensor`.
+        """
+        coordinates = self.coordinates_sensor
+        if self._lines is None:
+            return coordinates
+        return na.SpectralPositionalVectorArray(
+            wavelength=self._coordinates_lines.wavelength,
+            position=self._per_line(coordinates.position),
+        )
 
     @property
     def _axis_spectral(self) -> tuple[str, ...]:
         """
         The axes that an image which is integrated along wavelength is summed
-        over: :attr:`axis_line`, if the scene has several lines, and
+        over: that of the lines, if the scene has several, and
         :attr:`axis_wavelength`.
         """
         return (*self._shape_line, self.axis_wavelength)
@@ -1117,7 +1432,7 @@ class AbstractLinearInstrument(
         hold whole.
 
         There is one block for each wavelength of each spectral line of the
-        scene, see :attr:`axis_line`, so that the weights of every line,
+        scene, see :attr:`axis_ion`, so that the weights of every line,
         which can take as much memory again as the matrices, are never held
         at once, nor those of every wavelength of a scene of one band.
         Every block holds whole any of those axes along which this instrument
@@ -1288,7 +1603,9 @@ class AbstractLinearInstrument(
 
         axis_channel = self._axis_channel
         axis_wavelength = self.axis_wavelength
+        shape_ion = self._shape_ion
         shape_line = self._shape_line
+        lines = self._lines
 
         # the operators are assembled from weights and grids computed a block
         # at a time, and an instrument which defines the factors around them,
@@ -1337,8 +1654,10 @@ class AbstractLinearInstrument(
             for ax in shape_grid_sensor
             if ax not in array.shape
         }
-        shape_scene = shape_line | shape_wavelength | shape_scene_xy
-        shape_voxels = shape_channel | shape_scene
+        # a scene has a voxel for each ion, and the matrices one for each of
+        # the lines which the ions emit
+        shape_scene = shape_ion | shape_wavelength | shape_scene_xy
+        shape_voxels = shape_channel | shape_line | shape_wavelength | shape_scene_xy
         shape_weights = shape_channel | shape_line | shape_wavelength
         del array
 
@@ -1417,11 +1736,16 @@ class AbstractLinearInstrument(
 
         # the first pass counts the entries of every block, and the second
         # computes each block again, with its grids, and places them, so
-        # that the weights of no more than one block are held at once
+        # that the weights of no more than one block are held at once.
+        # The first also sums what each line brings to the sensors, which
+        # weighs the lines of an ion against each other in its backprojection
+        flux = np.zeros(math.prod(shape_line.values()))
         for index in blocks:
             weights = self._weights_block(index) if first is None else first
             first = None
             builder.count(*piece(weights, index=index, **kwargs_piece))
+            if lines is not None:
+                add_flux(flux, weights, index=index, axis_line=self.axis_line)
             del weights
 
         for index in blocks:
@@ -1447,6 +1771,14 @@ class AbstractLinearInstrument(
         # into the entries of the matrix, which acts on plain arrays
         forward = dimensionless(forward)
 
+        kwargs_lines = dict()
+        if lines is not None:
+            kwargs_lines = dict(
+                index_line=lines.index_ion,
+                ratio=lines.ratio,
+                blend=blend_lines(flux, lines.index_ion, lines.ratio),
+            )
+
         return Operators(
             forward=forward,
             backward=backward,
@@ -1455,6 +1787,7 @@ class AbstractLinearInstrument(
             shape_sensor=shape_sensor,
             shape_line=shape_line,
             where=where,
+            **kwargs_lines,
             **factors,
         )
 
@@ -1470,19 +1803,51 @@ class AbstractLinearInstrument(
         return coords.volume_cell((self.axis_wavelength, *self.axis_scene_xy))
 
     @property
+    def _volume_lines(self) -> na.AbstractScalar:
+        """
+        The volume of each voxel of each line of the scene, which is
+        :attr:`_volume_scene` if each ion is one line.
+        """
+        coords = self._coordinates_lines.spectral_positional
+
+        return coords.volume_cell((self.axis_wavelength, *self.axis_scene_xy))
+
+    def _summed_lines(self, a: na.AbstractScalar) -> na.AbstractScalar:
+        """
+        Images of each spectral line summed into those of each ion, with the
+        variances of an uncertain image added.
+
+        Parameters
+        ----------
+        a
+            The images of each line, along the axis of the lines.
+        """
+        if isinstance(a, na.AbstractUncertainScalarArray):
+            nominal = self._per_ion(a.nominal, weights=1)
+            width = np.sqrt(self._per_ion(np.square(a.width), weights=1))
+            return na.NormalUncertainScalarArray(nominal=nominal, width=width)
+        return self._per_ion(a, weights=1)
+
+    @property
     def _energy_per_photon(self) -> u.Quantity | na.AbstractScalar:
         """
         The energy per photon for each wavelength of the scene.
+
+        If the ions of the scene emit lines of their own, it is the energy
+        which the lines of an ion emit for each photon of its scene.
         """
 
         h = astropy.constants.h
         c = astropy.constants.c
 
-        w = self.coordinates_scene.wavelength.cell_centers(self.axis_wavelength)
+        if self._lines is None:
+            w = self.coordinates_scene.wavelength.cell_centers(self.axis_wavelength)
+            return h * c / w / u.photon
 
-        energy_per_photon = h * c / w / u.photon
+        w = self._coordinates_lines.wavelength.cell_centers(self.axis_wavelength)
+        energy = h * c / w / u.photon
 
-        return energy_per_photon
+        return self._per_ion(energy, weights=self._ratio_lines)
 
     def _collapse_wavelength(
         self,
@@ -1491,14 +1856,17 @@ class AbstractLinearInstrument(
         """
         Collapse the wavelength coordinates of an image to the band edges,
         which are the coordinates of an image integrated along the wavelength
-        axis, and over the spectral lines if the scene has several.
+        axis, and over the ions and the lines of the scene, whichever of
+        those the coordinates have.
 
         Parameters
         ----------
         coordinates
             The coordinates of the image before it is integrated.
         """
-        axis = self._axis_spectral
+        shape = na.shape(coordinates.wavelength)
+        axes = (self.axis_ion, self.axis_line, self.axis_wavelength)
+        axis = tuple(ax for ax in axes if ax is not None and ax in shape)
 
         return coordinates.replace(
             wavelength=na.stack(
@@ -1535,15 +1903,63 @@ class AbstractLinearInstrument(
 
         values_input = values_input.to(u.photon)
 
+        # the photons which each line of each ion emits
+        if self._lines is not None:
+            values_input = self._per_line(values_input) * self._ratio_lines
+
         values_output = na.regridding.regrid_from_weights(
             *self.weights,
             values_input=values_input,
         )
 
         return na.FunctionArray(
-            inputs=self.coordinates_sensor,
+            inputs=self._coordinates_sensor_lines,
             outputs=values_output,
         )
+
+    @property
+    def _blend(self) -> na.AbstractScalar:
+        """
+        The weight of each spectral line in the backprojection of its ion,
+        along the axis of the lines, see
+        :attr:`~ctis.instruments._operators.Operators.blend`, from
+        :attr:`weights`.
+        """
+        lines = self._lines
+        flux = np.zeros(lines.index_ion.size)
+        add_flux(flux, self.weights, index=dict(), axis_line=self.axis_line)
+        blend = blend_lines(flux, lines.index_ion, lines.ratio)
+        return na.ScalarArray(blend, axes=self.axis_line)
+
+    def _blended(
+        self,
+        values: na.AbstractScalar,
+        gain: float | na.AbstractScalar = 1,
+    ) -> na.AbstractScalar:
+        r"""
+        The backprojections of the spectral lines of the scene blended into
+        those of their ions, in photons of the scene.
+
+        The backprojection of an ion is :math:`\sum_l \alpha_l B_l`, the sum
+        of those of its lines, each times its weight, see :attr:`_blend`,
+        divided by :math:`\sum_l \alpha_l r_l g_l`, so that a scene of
+        :math:`P` photons gives :math:`P` back, which :math:`r_l` is the
+        ratio of the line and :math:`g_l` the signal of each of its photons.
+
+        Parameters
+        ----------
+        values
+            The backprojection of each line, in units of the signal, along
+            the axis of the lines.
+        gain
+            The signal of each photon of each line, along the axis of the
+            lines if it differs between them.
+        """
+        blend = self._blend
+        ratio = self._ratio_lines
+        summed = self._per_ion(values, weights=blend)
+        normal = self._per_ion(ratio * gain, weights=blend)
+        return summed / normal
 
     def image(
         self,
@@ -1573,24 +1989,55 @@ class AbstractLinearInstrument(
         integrate: bool = True,
     ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
 
+        return self._backproject_photons(image, integrate=integrate)
+
+    def _backproject_photons(
+        self,
+        image: na.AbstractScalar | na.AbstractFunctionArray,
+        integrate: bool = True,
+        gain: float | na.AbstractScalar = 1,
+    ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
+        """
+        The backprojection of :meth:`backproject`, from images of each
+        line which are counted in units of `gain` for each photon.
+
+        Parameters
+        ----------
+        image
+            The images captured by this instrument.
+        integrate
+            Whether the image is integrated along the wavelength axis.
+        gain
+            The signal of each photon of each line, if the ions of the scene
+            emit lines of their own, see :meth:`_blended`, by which those
+            images are divided, after the lines of each ion are blended.
+        """
         image = self._values_image(image, integrate=integrate)
 
         coordinates = self.coordinates_scene
+        lines = self._lines
 
         # an integrated image is spread evenly over the wavelengths of every
-        # line, so that the backprojection conserves its total
+        # ion, so that the backprojection conserves its total
         num_wavelength = coordinates.wavelength.shape[self.axis_wavelength] - 1
-        num_wavelength = num_wavelength * math.prod(self._shape_line.values())
+        num_wavelength = num_wavelength * math.prod(self._shape_ion.values())
 
         values_input = image
 
         if integrate:
             values_input = values_input / num_wavelength
+        elif lines is not None:
+            # the image of each wavelength of an ion is that of each of its
+            # lines at that wavelength
+            values_input = self._per_line(values_input)
 
         values_output = na.regridding.regrid_from_weights(
             *self.weights_transpose,
             values_input=values_input,
         )
+
+        if lines is not None:
+            values_output = self._blended(values_output, gain=gain)
 
         values_output = values_output * self._energy_per_photon
 
@@ -1714,7 +2161,7 @@ class IdealInstrument(
     :attr:`quantum_yield` varies along :attr:`axis_wavelength` or across the
     sensor, or if it varies along an axis of its own, such as time.
     The quantum yield can be different for each channel, and for each
-    spectral line of a scene which has several, :attr:`axis_line`.
+    ion of a scene which has several, :attr:`axis_ion`.
     Neither can a subclass which replaces :meth:`image`, :meth:`backproject`
     or one of the methods they are built from, which is left to its own
     methods.
@@ -1850,20 +2297,73 @@ class IdealInstrument(
     The logical axes of :attr:`psf` which run along :attr:`axis_sensor_xy`.
     """
 
-    axis_line: None | str = None
+    axis_ion: None | str = None
     """
     The logical axis of :attr:`coordinates_scene` and
-    :attr:`coordinates_sensor` which separates the spectral lines of the
-    scene, or :obj:`None` (the default) if the scene is one band of
-    wavelengths.
+    :attr:`coordinates_sensor` which separates the ions of the scene, or
+    :obj:`None` (the default) if the scene is one band of wavelengths.
 
-    Each line has its own wavelengths along :attr:`axis_wavelength`, the same
-    number for every line, and all the lines are imaged onto the same
+    Each ion has its own wavelengths along :attr:`axis_wavelength`, the same
+    number for every ion, and all the ions are imaged onto the same
     sensors.
     An image which is integrated along wavelength is therefore summed over
-    the lines too, and the backprojection of one is spread over the
-    wavelengths of every line.
-    The :attr:`quantum_yield` can be different for each line.
+    the ions too, and the backprojection of one is spread over the
+    wavelengths of every ion.
+    The :attr:`quantum_yield` can be different for each ion.
+    """
+
+    axis_line: None | str = None
+    """
+    The logical axis of :attr:`wavelength_line` and :attr:`ratio_line` which
+    separates the spectral lines that the ions of the scene emit, or
+    :obj:`None` (the default) if each ion is one line, at the wavelengths of
+    the scene.
+
+    The three are given together.
+    The :attr:`quantum_yield` can then be different for each line.
+    """
+
+    wavelength_line: None | u.Quantity | na.AbstractScalar = None
+    r"""
+    The rest wavelength of each spectral line that the ions of the scene
+    emit, along :attr:`axis_line`, or :obj:`None` (the default) if each ion
+    is one line, at the wavelengths of the scene.
+
+    The scene of an ion is then the spectrum of its velocities, and each of
+    its lines images that spectrum at its own wavelengths: the rest
+    wavelength of the line shifted by each velocity, :math:`(1 + v / c)
+    \lambda_0`.
+    So the scene is given on a grid of velocities, as a
+    :class:`~named_arrays.AbstractDopplerPositionalVectorArray`, and the
+    lines of an ion have the same intensity ratio at every velocity, which
+    those of one ion, whose ratio does not depend on the plasma, have.
+    """
+
+    ratio_line: None | na.AbstractScalar = None
+    r"""
+    The photons which each spectral line emits for each photon of the scene
+    of each ion, with the axes :attr:`axis_ion` and :attr:`axis_line`, or
+    :obj:`None` (the default) if each ion is one line.
+
+    A line belongs to the one ion for which its ratio is not zero, and every
+    ion emits at least one line.
+    The scene of an ion is in the units of the photons of a line whose ratio
+    is one, or of the photons of all its lines together if its ratios sum to
+    one, and a photon of the scene has the energy which its lines emit for
+    it.
+
+    :meth:`image` sums the images of the lines of each ion.
+    :meth:`backproject` blends the backprojections of the lines of an ion
+    as the matrices do, see
+    :attr:`~ctis.instruments._operators.Operators.blend`: each line is
+    weighted by its share of the photons of the ion which reach the sensors,
+    :math:`\alpha_l = r_l \Phi_l / \sum_m r_m \Phi_m`, where :math:`r_l` is
+    its ratio and :math:`\Phi_l` the sum of its weights, before the signal
+    is turned into photons.
+
+    The matrices and the factors around them are those of the ratios when
+    they were assembled, and a new instrument, such as one which
+    :func:`dataclasses.replace` makes, assembles its own.
     """
 
     where_sensor: None | na.AbstractScalarArray = None
@@ -1912,11 +2412,19 @@ class IdealInstrument(
         )
 
     def _shot_noise(self, image: na.ScalarArray) -> na.ScalarArray:
-        # photon shot noise, converted back into electrons to match the
-        # electron-valued image
-        photons = image / self.quantum_yield
+        """
+        The width of the photon shot noise of an image of each line, in the
+        electrons of the image.
+
+        Parameters
+        ----------
+        image
+            The electrons expected of each line.
+        """
+        quantum_yield = self._per_line(self.quantum_yield)
+        photons = image / quantum_yield
         uncertainty = np.sqrt(photons.to_value(u.ph)) * u.ph
-        return uncertainty * self.quantum_yield
+        return uncertainty * quantum_yield
 
     def distortion(self, coordinates: na.SpectralPositionalVectorArray):
         """
@@ -1967,11 +2475,14 @@ class IdealInstrument(
     @functools.cached_property
     def _coordinates_input(self) -> na.AbstractSpectralPositionalVectorArray:
         """
-        The :attr:`coordinates_scene` property mapped onto the sensor plane and
-        transformed onto cell centers along the wavelength axis.
+        The coordinates of the lines of the scene mapped onto the sensor
+        plane and transformed onto cell centers along the wavelength axis.
+
+        The coordinates of the lines are :attr:`coordinates_scene` if each
+        ion is one line.
         """
 
-        coordinates_input = self.distortion(self.coordinates_scene)
+        coordinates_input = self.distortion(self._coordinates_lines)
 
         coordinates_input = coordinates_input.cell_centers(self.axis_wavelength)
 
@@ -1980,11 +2491,13 @@ class IdealInstrument(
     @functools.cached_property
     def _coordinates_output(self) -> na.AbstractSpectralPositionalVectorArray:
         """
-        The :attr:`coordinates_sensor` perturbed to avoid degeneracies while
-        resampling and transformed onto cell centers along the wavelength axis.
+        The coordinates of the sensor for each line of the scene, transformed
+        onto cell centers along the wavelength axis.
+
+        They are :attr:`coordinates_sensor` if each ion is one line.
         """
 
-        coordinates_output = self.coordinates_sensor
+        coordinates_output = self._coordinates_sensor_lines
 
         coordinates_output = coordinates_output.cell_centers(self.axis_wavelength)
 
@@ -2084,25 +2597,32 @@ class IdealInstrument(
         dtype
             The precision of the factors.
         """
-        shape_voxels = shape_channel | shape_scene
+        # the factors are those of the voxels of each line, which are those
+        # of the scene if each ion is one line
+        shape_ion = self._shape_ion
+        shape_spatial = {ax: n for ax, n in shape_scene.items() if ax not in shape_ion}
+        shape_voxels = shape_channel | shape_line | shape_spatial
         shape_pixels = shape_channel | shape_sensor
 
+        # the volume of the voxel of the scene which each voxel of a line
+        # comes from, and the energy of a photon of that scene
         exposure = self.area_effective * self.timedelta_exposure
-        volume = self._volume_scene
-        energy = self._energy_per_photon
+        volume = self._per_line(self._volume_scene)
+        energy = self._per_line(self._energy_per_photon)
+        quantum_yield = self._per_line(self.quantum_yield)
 
-        # an image is spread over the wavelengths of every line
+        # an image is spread over the wavelengths of every ion
         num_wavelength = shape_scene[self.axis_wavelength]
-        num_wavelength = num_wavelength * math.prod(shape_line.values())
+        num_wavelength = num_wavelength * math.prod(shape_ion.values())
 
         # the units that `image` and `backproject` give their results in
-        unit_images = u.photon * na.unit_normalized(self.quantum_yield)
+        unit_images = u.photon * na.unit_normalized(quantum_yield)
         unit_scene = u.erg / na.unit_normalized(volume) / na.unit_normalized(exposure)
 
         # the factors that `image` applies to the scene before resampling it,
         # and those that `backproject` applies around its resampling
         scale = (1 * unit_scene) * exposure * volume / energy
-        scale_backproject = (1 * unit_images) / self.quantum_yield / num_wavelength
+        scale_backproject = (1 * unit_images) / quantum_yield / num_wavelength
         scale_backproject = scale_backproject * energy / volume / exposure
 
         kwargs_scale = dict(a=scale, shape=shape_voxels, unit=u.photon)
@@ -2112,7 +2632,7 @@ class IdealInstrument(
             unit=unit_scene,
         )
         kwargs_gain = dict(
-            a=self.quantum_yield,
+            a=quantum_yield,
             shape=shape_channel | shape_line,
             unit=unit_images / u.photon,
         )
@@ -2263,6 +2783,7 @@ class IdealInstrument(
         shape_line = operators.shape_line
         shape_photons = operators.shape_channel | shape_line | operators.shape_sensor
         dims_frames = tuple(shape_frames.values())
+        quantum_yield = self._per_line(self.quantum_yield)
 
         if noise:
             # the photons expected in every pixel at all the wavelengths of
@@ -2277,7 +2798,7 @@ class IdealInstrument(
             photons = na.random.poisson(expected)
 
             # convert the measured photons into electrons
-            electrons = photons * self.quantum_yield
+            electrons = photons * quantum_yield
             if shape_line:
                 electrons = electrons.sum(tuple(shape_line))
 
@@ -2287,7 +2808,7 @@ class IdealInstrument(
             if uncertainty:
                 # the width of the shot noise is that of the photons
                 # expected, whatever the noise drawn above
-                width = self._shot_noise(expected * self.quantum_yield)
+                width = self._shot_noise(expected * quantum_yield)
                 variance = np.square(width)
                 if shape_line:
                     variance = variance.sum(tuple(shape_line))
@@ -2372,8 +2893,9 @@ class IdealInstrument(
                 noise=noise,
             )
 
-        # convert the measured photons into electrons
-        electrons = result.outputs * self.quantum_yield
+        # convert the measured photons of each line into electrons
+        quantum_yield = self._per_line(self.quantum_yield)
+        electrons = result.outputs * quantum_yield
         coordinates = result.inputs
 
         if uncertainty:
@@ -2382,11 +2904,10 @@ class IdealInstrument(
             if not noise:
                 expected = electrons
             elif integrate:
-                expected = self._image_expected(scene).outputs * self.quantum_yield
+                expected = self._image_expected(scene).outputs * quantum_yield
             else:
-                expected = (
-                    super().image(scene=scene, noise=False).outputs * self.quantum_yield
-                )
+                expected = super().image(scene=scene, noise=False).outputs
+                expected = expected * quantum_yield
 
             if integrate:
                 # the variance of each wavelength is given the sign of the
@@ -2412,6 +2933,14 @@ class IdealInstrument(
             else:
                 # the electrons counted in a pixel cannot be negative
                 electrons = np.maximum(electrons, 0)
+
+        elif self._lines is not None:
+            # the image of each wavelength of an ion is the sum of those of
+            # its lines there, whose noise is independent
+            electrons = self._per_ion(electrons, weights=1)
+            coordinates = self.coordinates_sensor
+            if uncertainty:
+                width = np.sqrt(self._per_ion(np.square(width), weights=1))
 
         if uncertainty:
             electrons = na.NormalUncertainScalarArray(nominal=electrons, width=width)
@@ -2516,7 +3045,7 @@ class IdealInstrument(
             return None
 
         result = operators.backproject(values)
-        result *= operators.scale_backproject
+        result *= operators.scale_backproject_scene
         result = result.reshape(result.shape[:~0] + tuple(shape_frames.values()))
 
         return na.FunctionArray(
@@ -2547,20 +3076,37 @@ class IdealInstrument(
             Whether the image is integrated along the wavelength axis.
         """
 
-        # convert the measured electrons back into photons, with none in the
-        # pixels which the instrument does not model, whatever they hold
+        # the measured electrons, with none in the pixels which the
+        # instrument does not model, whatever they hold
         if isinstance(image, na.AbstractFunctionArray):
-            outputs = self._masked(image.outputs) / self.quantum_yield
-            image = image.replace(outputs=outputs)
+            image = image.replace(outputs=self._masked(image.outputs))
         else:
-            image = self._masked(image) / self.quantum_yield
+            image = self._masked(image)
+
+        exposure = self.area_effective * self.timedelta_exposure
+
+        # the backprojections of the lines of an ion are blended before
+        # their electrons are turned into photons, as the matrices blend them
+        if self._lines is not None:
+            result = self._backproject_photons(
+                image=image,
+                integrate=integrate,
+                gain=self._per_line(self.quantum_yield),
+            )
+            return result / exposure
+
+        # converted back into photons
+        if isinstance(image, na.AbstractFunctionArray):
+            image = image.replace(outputs=image.outputs / self.quantum_yield)
+        else:
+            image = image / self.quantum_yield
 
         result = super().backproject(
             image=image,
             integrate=integrate,
         )
 
-        return result / (self.area_effective * self.timedelta_exposure)
+        return result / exposure
 
 
 @dataclasses.dataclass
@@ -2588,8 +3134,8 @@ class OptikaInstrument(
     for a scene which is negative somewhere.
     The variance of the noise of those images is taken from one
     variance-to-mean ratio of the sensor for all the wavelengths of a
-    spectral line, the middle of its range, so a scene of several lines
-    names the axis which separates them, :attr:`axis_line`.
+    spectral line, the middle of its range, so a scene of several ions
+    names the axis which separates them, :attr:`axis_ion`.
     If the ratio strays from the middle of its range by more than two parts
     in a thousand within a line, if the sensor does not respond to one of
     the wavelengths, if its signal or the variance of its noise is not
@@ -2685,18 +3231,73 @@ class OptikaInstrument(
     position coordinate.
     """
 
-    axis_line: None | str = None
+    axis_ion: None | str = None
     """
     The logical axis of :attr:`coordinates_scene` which separates the
-    spectral lines of the scene, or :obj:`None` (the default) if the scene is
-    one band of wavelengths.
+    ions of the scene, or :obj:`None` (the default) if the scene is one band
+    of wavelengths.
 
-    Each line has its own wavelengths along :attr:`axis_wavelength`, the same
-    number for every line, and all the lines are imaged onto the same
+    Each ion has its own wavelengths along :attr:`axis_wavelength`, the same
+    number for every ion, and all the ions are imaged onto the same
     sensors.
     An image which is integrated along wavelength is therefore summed over
-    the lines too, and the backprojection of one is spread over the
-    wavelengths of every line.
+    the ions too, and the backprojection of one is spread over the
+    wavelengths of every ion.
+    """
+
+    axis_line: None | str = None
+    """
+    The logical axis of :attr:`wavelength_line` and :attr:`ratio_line` which
+    separates the spectral lines that the ions of the scene emit, or
+    :obj:`None` (the default) if each ion is one line, at the wavelengths of
+    the scene.
+
+    The three are given together.
+    The response of the sensor is then that of each line, at its own
+    wavelengths.
+    """
+
+    wavelength_line: None | u.Quantity | na.AbstractScalar = None
+    r"""
+    The rest wavelength of each spectral line that the ions of the scene
+    emit, along :attr:`axis_line`, or :obj:`None` (the default) if each ion
+    is one line, at the wavelengths of the scene.
+
+    The scene of an ion is then the spectrum of its velocities, and each of
+    its lines images that spectrum at its own wavelengths: the rest
+    wavelength of the line shifted by each velocity, :math:`(1 + v / c)
+    \lambda_0`.
+    So the scene is given on a grid of velocities, as a
+    :class:`~named_arrays.AbstractDopplerPositionalVectorArray`, and the
+    lines of an ion have the same intensity ratio at every velocity, which
+    those of one ion, whose ratio does not depend on the plasma, have.
+    """
+
+    ratio_line: None | na.AbstractScalar = None
+    r"""
+    The photons which each spectral line emits for each photon of the scene
+    of each ion, with the axes :attr:`axis_ion` and :attr:`axis_line`, or
+    :obj:`None` (the default) if each ion is one line.
+
+    A line belongs to the one ion for which its ratio is not zero, and every
+    ion emits at least one line.
+    The scene of an ion is in the units of the photons of a line whose ratio
+    is one, or of the photons of all its lines together if its ratios sum to
+    one, and a photon of the scene has the energy which its lines emit for
+    it.
+
+    :meth:`image` sums the images of the lines of each ion.
+    :meth:`backproject` blends the backprojections of the lines of an ion
+    as the matrices do, see
+    :attr:`~ctis.instruments._operators.Operators.blend`: each line is
+    weighted by its share of the photons of the ion which reach the sensors,
+    :math:`\alpha_l = r_l \Phi_l / \sum_m r_m \Phi_m`, where :math:`r_l` is
+    its ratio and :math:`\Phi_l` the sum of its weights, before the signal
+    is turned into photons.
+
+    The matrices and the factors around them are those of the ratios when
+    they were assembled, and a new instrument, such as one which
+    :func:`dataclasses.replace` makes, assembles its own.
     """
 
     where_sensor: None | na.AbstractScalarArray = None
@@ -2788,9 +3389,12 @@ class OptikaInstrument(
         index: dict[str, slice],
     ) -> na.AbstractSpectralPositionalVectorArray:
         """
-        The part of :attr:`coordinates_scene` which a block of
-        :attr:`weights` is computed from: the vertices of the cells it holds,
-        which are one more than the cells along the wavelength axis.
+        The part of the coordinates of the lines of the scene which a block
+        of :attr:`weights` is computed from: the vertices of the cells it
+        holds, which are one more than the cells along the wavelength axis.
+
+        The coordinates of the lines are :attr:`coordinates_scene` if each
+        ion is one line.
 
         Parameters
         ----------
@@ -2802,7 +3406,7 @@ class OptikaInstrument(
         if ax in index:
             cells = range(self._shape_wavelength[ax])[index[ax]]
             index[ax] = slice(cells.start, cells.stop + 1)
-        return _sliced(self.coordinates_scene, index)
+        return _sliced(self._coordinates_lines, index)
 
     @functools.cached_property
     def weights_transpose(
@@ -2810,7 +3414,7 @@ class OptikaInstrument(
     ) -> tuple[na.AbstractScalar, dict[str, int], dict[str, int]]:
         return self.system.weights_transposed(
             weights=self.weights,
-            coordinates=self.coordinates_scene,
+            coordinates=self._coordinates_lines,
             axis_wavelength=self.axis_wavelength,
             axis_field=self.axis_scene_xy,
         )
@@ -2898,14 +3502,19 @@ class OptikaInstrument(
         axis_pixel = self.axis_sensor_xy
         num_wavelength = shape_scene[axis_wavelength]
 
-        shape_voxels = shape_channel | shape_scene
+        # the factors are those of the voxels of each line, which are those
+        # of the scene if each ion is one line
+        shape_ion = self._shape_ion
+        shape_spatial = {ax: n for ax, n in shape_scene.items() if ax not in shape_ion}
+        shape_voxels = shape_channel | shape_line | shape_spatial
         shape_pixels = shape_channel | shape_sensor
         shape_response = shape_channel | shape_line
         shape_response = shape_response | {axis_wavelength: num_wavelength}
 
-        # one pixel, since the response of the sensor is that of any of them
+        # one pixel, since the response of the sensor is that of any of them,
+        # at the wavelengths of each line
         inputs = na.SpectralPositionalVectorArray(
-            wavelength=self.coordinates_scene.spectral_positional.wavelength,
+            wavelength=self._coordinates_lines.spectral_positional.wavelength,
             position=na.Cartesian2dVectorArray(0, 0) * u.pix,
         )
         ones = na.ScalarArray(
@@ -2965,21 +3574,28 @@ class OptikaInstrument(
         # gives the signal of one photon a second.
         # If it gives another, or takes no light in units of energy, the
         # factors have no such energy, and a scene in units of energy is
-        # left to the named arrays
+        # left to the named arrays.
+        # The ions of a scene which emit lines of their own are not asked,
+        # since this instrument divides such a scene by the energy which
+        # the lines emit for each of its photons before the sensor sees it
         energy = self._energy_per_photon
-        try:
-            exposed_energy = sensor.expose(
-                image=na.FunctionArray(inputs=inputs, outputs=ones * rate * energy),
-                direction=direction,
-                axis_wavelength=axis_wavelength,
-                noise=False,
-                integrate=False,
-            ).outputs
-            error = np.abs(exposed_energy - exposed.nominal)
-            if not np.all(error <= tolerance * exposed.nominal):
+        if self._lines is None:
+            try:
+                exposed_energy = sensor.expose(
+                    image=na.FunctionArray(
+                        inputs=inputs,
+                        outputs=ones * rate * energy,
+                    ),
+                    direction=direction,
+                    axis_wavelength=axis_wavelength,
+                    noise=False,
+                    integrate=False,
+                ).outputs
+                error = np.abs(exposed_energy - exposed.nominal)
+                if not np.all(error <= tolerance * exposed.nominal):
+                    energy = None
+            except u.UnitsError:
                 energy = None
-        except u.UnitsError:
-            energy = None
 
         unit_images = na.unit_normalized(exposed.nominal)
 
@@ -3010,7 +3626,9 @@ class OptikaInstrument(
         vmr = vmr[index_pixel]
         absorbed = absorbed[index_pixel]
 
-        volume = self._volume_scene
+        # the volume of the voxel of the scene which each voxel of a line
+        # comes from
+        volume = self._per_line(self._volume_scene)
         area = 1 * system.weights_unit
 
         # the unit that `backproject` gives its result in
@@ -3020,10 +3638,10 @@ class OptikaInstrument(
         # the factors that `image` applies to the scene around its
         # resampling, and those that `backproject` applies around its own
         # The sensor spreads an image over the wavelengths of one line, and
-        # the backprojection spreads it over those of every line
+        # the backprojection spreads it over those of every ion
         scale = (1 * unit_scene) * volume * area * gain
         scale_backproject = absorbed / area / volume
-        scale_backproject = scale_backproject / math.prod(shape_line.values())
+        scale_backproject = scale_backproject / math.prod(shape_ion.values())
 
         kwargs_scale = dict(a=scale, shape=shape_voxels, unit=unit_images)
         kwargs_scale_backproject = dict(
@@ -3136,11 +3754,13 @@ class OptikaInstrument(
     ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
 
         # optika takes a scene with its coordinates, which are those of this
-        # instrument, whichever the scene was given with
-        scene = na.FunctionArray(
-            inputs=self.coordinates_scene,
-            outputs=self._values_scene(scene),
-        )
+        # instrument, whichever the scene was given with, or the scene of
+        # each line of each ion, if the ions emit lines of their own
+        values = self._values_scene(scene)
+        if self._lines is None:
+            scene = na.FunctionArray(inputs=self.coordinates_scene, outputs=values)
+        else:
+            scene = self._scene_lines(values)
 
         # optika integrates an image over the wavelengths of one line, and
         # adds the read noise of the sensor to it, so the lines of a scene
@@ -3163,8 +3783,15 @@ class OptikaInstrument(
         )
 
         # optika images every pixel, and adds read noise to each, and a pixel
-        # which this instrument does not model has neither light nor noise
+        # which this instrument does not model has neither light nor noise.
+        # The image of each wavelength of an ion is the sum of those of its
+        # lines there
         if not summed:
+            if self._lines is not None:
+                result = na.FunctionArray(
+                    inputs=self.coordinates_sensor,
+                    outputs=self._summed_lines(result.outputs),
+                )
             return result.replace(outputs=self._masked(result.outputs))
 
         axis = self._axis_spectral
@@ -3205,8 +3832,11 @@ class OptikaInstrument(
         values = self._masked(values)
 
         # read ahead of the backprojection, so that an instrument whose
-        # `axis_line` is not an axis of its scene says so before the work
+        # `axis_ion` is not an axis of its scene says so before the work
         shape_line = self._shape_line
+
+        if self._lines is not None:
+            return self._backproject_lines(values, integrate=integrate, unit=unit)
 
         # rebuild the detector image over the full sensor wavelength grid; optika
         # spreads the integrated readout back over wavelength and inverts the
@@ -3235,3 +3865,156 @@ class OptikaInstrument(
             result = result.replace(outputs=result.outputs / num_line)
 
         return result
+
+    def _scene_lines(
+        self,
+        values: na.AbstractScalar,
+    ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
+        """
+        The scene of each spectral line of each ion, as optika images it:
+        the photons which the line emits from each voxel of the scene of its
+        ion, as the radiance of the voxels of the line, on their coordinates.
+
+        A scene in units of energy is divided by the energy which the lines
+        emit for each of its photons first.
+
+        Parameters
+        ----------
+        values
+            The scene of each ion.
+        """
+        volume = self._volume_scene
+        unit_photons = u.photon / u.s / self.system.weights_unit
+        unit_photons = unit_photons / na.unit_normalized(volume)
+        if not na.unit_normalized(values).is_equivalent(unit_photons):
+            values = values / self._energy_per_photon
+
+        photons = self._per_line(values * volume) * self._ratio_lines
+
+        return na.FunctionArray(
+            inputs=self._coordinates_lines,
+            outputs=photons / self._volume_lines,
+        )
+
+    def _photons_per_signal(self, integrate: bool) -> na.AbstractScalar:
+        """
+        The photons at each wavelength of each spectral line which one unit
+        of the signal of a pixel is taken for, as the sensor inverts its
+        response for :meth:`backproject`, for an image which is integrated
+        along wavelength or one of each wavelength.
+
+        Parameters
+        ----------
+        integrate
+            Whether the signal is integrated along wavelength, and so spread
+            over the wavelengths of a line.
+        """
+        system = self.system
+        sensor = system.sensor
+        axis_wavelength = self.axis_wavelength
+        axis_pixel = self.axis_sensor_xy
+        num_wavelength = self._shape_wavelength[axis_wavelength]
+
+        # one pixel, since the response of the sensor is that of any of them
+        inputs = na.SpectralPositionalVectorArray(
+            wavelength=self._coordinates_lines.spectral_positional.wavelength,
+            position=na.Cartesian2dVectorArray(0, 0) * u.pix,
+        )
+        ones = na.ScalarArray(
+            ndarray=np.ones((num_wavelength, 1, 1)),
+            axes=(axis_wavelength, *axis_pixel),
+        )
+
+        # the unit of the signal of the sensor
+        exposed = sensor.expose(
+            image=na.FunctionArray(inputs=inputs, outputs=ones * u.photon / u.s),
+            direction=system.direction,
+            axis_wavelength=axis_wavelength,
+            noise=False,
+            integrate=False,
+        ).outputs
+        unit_images = na.unit_normalized(exposed)
+
+        signal = ones[{axis_wavelength: 0}] if integrate else ones
+        absorbed = sensor.photons_absorbed(
+            image=na.FunctionArray(inputs=inputs, outputs=signal * unit_images),
+            direction=system.direction,
+            axis_wavelength=axis_wavelength,
+            integrate=integrate,
+        ).outputs
+
+        index_pixel = {ax: 0 for ax in axis_pixel if ax in na.shape(absorbed)}
+        return absorbed[index_pixel]
+
+    def _backproject_lines(
+        self,
+        values: na.AbstractScalar,
+        integrate: bool,
+        unit: None | u.UnitBase,
+    ) -> na.FunctionArray[na.SpectralPositionalVectorArray, na.AbstractScalar]:
+        r"""
+        The backprojection of images of a scene whose ions emit lines of
+        their own, which blends the backprojections of the lines of each
+        ion as the matrices do.
+
+        optika backprojects each line with its own response of the sensor,
+        :math:`a_l`, the photons which one unit of the signal is taken for:
+        :math:`a_l T_l y / (A V_l)`, from the conservative transpose
+        :math:`T_l` of the line, the area :math:`A` of the weights and the
+        volume :math:`V_l` of its voxels.
+        The backprojection of an ion is :math:`\sum_l \alpha_l T_l y`, which
+        the response of each line then turns into photons of the scene, see
+        :attr:`~ctis.instruments._operators.Operators.scale_backproject_scene`.
+
+        Parameters
+        ----------
+        values
+            The images, with none in the pixels which the instrument does not
+            model.
+        integrate
+            Whether the images are integrated along the wavelength axis.
+        unit
+            The unit of the result, see :meth:`backproject`.
+        """
+        # the image of each wavelength of an ion is that of each of its lines
+        # at that wavelength
+        if not integrate:
+            values = self._per_line(values)
+
+        image = na.FunctionArray(
+            inputs=self._coordinates_sensor_lines,
+            outputs=values,
+        )
+
+        backprojected = self.system.backproject_from_weights(
+            self.weights_transpose,
+            image,
+            coordinates=self._coordinates_lines,
+            axis_wavelength=self.axis_wavelength,
+            axis_field=self.axis_scene_xy,
+            integrate=integrate,
+        ).outputs
+
+        # what the matrices give each line, times the area of the weights
+        absorbed = self._photons_per_signal(integrate=integrate)
+        transposed = backprojected * self._volume_lines / absorbed
+
+        blend = self._blend
+        summed = self._per_ion(transposed, weights=blend)
+        normal = self._per_ion(self._ratio_lines / absorbed, weights=blend)
+
+        result = summed / normal / self._volume_scene
+
+        # spread over the wavelengths of every ion, as the matrices spread it
+        if integrate:
+            result = result / math.prod(self._shape_ion.values())
+
+        if unit is not None:
+            if not unit.is_equivalent(na.unit_normalized(result)):
+                result = result * self._energy_per_photon
+            result = result.to(unit)
+
+        return na.FunctionArray(
+            inputs=self.coordinates_scene,
+            outputs=result,
+        )

@@ -98,7 +98,8 @@ Where things stand
       - The model of an optical system and its sensor on the same matrices:
         the gain of each wavelength folded into them,
         one variance-to-mean ratio for each spectral line,
-        and the lines of a scene along an axis the instrument names, ``axis_line``
+        and the lines of a scene along an axis the instrument names,
+        ``axis_line``, which is ``axis_ion`` from 0.8.0
     * - Matrices assembled a wavelength at a time
       - `ctis #54 <https://github.com/sun-data/ctis/pull/54>`__
       - Unreleased
@@ -116,6 +117,16 @@ Where things stand
         elsewhere the images are zero, the backprojection takes nothing,
         and MART leaves the pixels out of its merit,
         on the matrices and on the reference path alike
+    * - Ions which emit several lines, ``axis_ion``
+      - `ctis #57 <https://github.com/sun-data/ctis/pull/57>`__
+      - Unmerged
+      - The scene of each ion on a grid of velocities,
+        imaged by each of its lines at its own rest wavelength
+        with a fixed photon ratio, as tempest ties O IV and Mg X,
+        for :class:`~ctis.instruments.IdealInstrument`
+        and :class:`~ctis.instruments.OptikaInstrument`:
+        each line keeps its own gain and variance-to-mean ratio,
+        and the backprojection of an ion blends those of its lines as tempest does
     * - ``torch`` ``Regridder``
       - ctis ``feature/parametric-inverter``, ``feature/elastic-net-inverter``
       - Unmerged
@@ -479,9 +490,9 @@ which every gate compares against.
   A block is every channel of one wavelength of one spectral line,
   which :mod:`optika` computes on its own,
   and the builder of regridding takes no offsets, scale or factor of its own:
-  how the tied lines of ESIS fold into their windows,
+  how the lines of an ion of ESIS take the scene of their ion,
   and how their backprojections are weighted against each other,
-  are settled in ctis in M8.
+  are settled in ctis; see `Risks and open questions`_.
   The first pass cannot be skipped.
   The counting pass of the clipping kernel gives only an upper bound,
   1.5 to 1.8 times the entries kept,
@@ -546,7 +557,7 @@ which every gate compares against.
   which moves 2.3e-4 of the charge,
   and within the ±210 km/s window of one line it moves under 3e-6.
   So the scene of ESIS keeps its lines along an axis of their own,
-  which the instrument names with ``axis_line``,
+  which the instrument names with ``axis_ion``,
   and the forward matrix sums only within a line.
   Each line has its own wavelengths along the wavelength axis,
   the same number for every line.
@@ -1317,30 +1328,30 @@ The rest are questions to settle before the milestone that needs them.
   M3 generalizes the ``torch`` ``Regridder`` of a teammate,
   and M8 ports the tempest scripts of the same teammate.
   M3 needs that teammate's review,
-  and the ownership of M8 needs agreeing before it starts.
+  and M8 is ours, as agreed on 2026-12-03.
 - **Which pixels to leave out (M8).**
   ctis can leave pixels out of the fit, with ``where_sensor``,
   but which ones is for esis to measure.
   The widths of the shadow of the storage mask on each sensor
   were measured from the Level-1 images in July,
   and should be measured again, since those images have been reduced differently since.
-- **How tied lines are weighted (M6, M8).**
-  The weights of a tied line fold into the columns of its window with a fixed ratio,
-  which ctis can express by moving and scaling the entries of a block
-  before the builder of regridding takes them.
-  The backprojection is the open part.
-  Tempest blends the conservative transposes of the lines of a window,
-  each by its share of the flux of the window,
-  a total known only once every block has been built once.
-  The conservative transpose of the tied forward operator would weight them otherwise,
-  and the ``Regridder`` refuses to form it,
-  since an entry summed over lines no longer says which line it came from.
+- **How the lines of an ion are weighted (resolved).**
+  As tempest weights them, in ctis #57.
+  The scene of an ion is on a grid of velocities,
+  and each of its lines images it at its own rest wavelength with a fixed photon ratio,
+  :math:`r_l`.
+  The matrices keep each line apart, as a voxel of its own,
+  which takes the scene of its ion times its ratio on the way in,
+  so each line has its own gain and variance-to-mean ratio.
+  The backprojection of an ion sums the conservative transposes of its lines,
+  each times its share of the photons of the ion which reach the sensors,
+  :math:`\alpha_l = r_l \Phi_l / \sum_m r_m \Phi_m`,
+  where :math:`\Phi_l` is the sum of the weights of the line,
+  found in the first pass of the build,
+  before the response of the sensor turns the sum into the scene.
   The scaling of a backprojection otherwise cancels in MART,
   so this weighting is the one choice in its values that changes the solution.
-  The builder of M6 takes no factor for the backprojection,
-  so M8 scales the backprojection of each tied line by its share in ctis,
-  as tempest does, from totals found in the first pass.
-  The loop over lines stays on the esis side,
+  Which lines an ion emits, and their ratios, are for esis to say,
   so regridding knows nothing of ESIS.
 - **GPU-built weights differ slightly (M4, M5, M7, M8).**
   The GPU clipping keeps a few tiny overlaps the CPU build drops,
@@ -1361,7 +1372,8 @@ The rest are questions to settle before the milestone that needs them.
   See `Design`_.
 - **How an instrument names its spectral lines (resolved).**
   With an axis of the coordinates of the scene, which the instrument names:
-  ``axis_line``, on :class:`~ctis.instruments.IdealInstrument`
+  ``axis_ion``, ``axis_line`` before 0.8.0,
+  on :class:`~ctis.instruments.IdealInstrument`
   and :class:`~ctis.instruments.OptikaInstrument` alike.
   Each line has its own wavelengths along the wavelength axis,
   the same number for every line.
@@ -1370,7 +1382,9 @@ The rest are questions to settle before the milestone that needs them.
   which gives one image for each of its elements.
   The quantum yield of an :class:`~ctis.instruments.IdealInstrument`
   can differ from line to line and stay on the matrices.
-  Lines whose windows differ in length, and lines tied in one window, are left to M8.
+  An ion which emits several lines names them with ``axis_line``,
+  and gives their rest wavelengths and ratios with ``wavelength_line`` and ``ratio_line``,
+  on a scene given on a grid of velocities.
 - **A scene in units of energy (resolved).**
   The matrices of :class:`~ctis.instruments.OptikaInstrument` take a scene in photons,
   the unit its backprojection returns by default.
