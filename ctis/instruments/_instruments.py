@@ -562,6 +562,78 @@ class AbstractInstrument(
         """
         return (*self._shape_line, self.axis_wavelength)
 
+    def _check_axes(self) -> None:
+        """
+        Check the axes which this instrument names: :attr:`axis_wavelength`
+        should be the name of an axis of the wavelengths of
+        :attr:`coordinates_scene` and of those of :attr:`coordinates_sensor`,
+        :attr:`axis_scene_xy` the names of two axes of the positions of
+        :attr:`coordinates_scene`, and :attr:`axis_sensor_xy` the names of
+        two axes of the positions of :attr:`coordinates_sensor`.
+
+        A sensor whose wavelengths are those of the scene, the same array, as
+        those of :class:`OptikaInstrument` are, is not checked again, so that
+        a wrong :attr:`axis_wavelength` is reported once, of the scene.
+
+        Every method which takes a scene or images reads them through
+        :meth:`_values_scene` or :meth:`_values_image`, and the matrices are
+        assembled by :meth:`_operators_new`, which all call this first, so an
+        instrument which names an axis wrongly raises the same error from
+        each of them, which names the axis, before anything is computed
+        along it.
+
+        Raises
+        ------
+        ValueError
+            If any of those is not the name of one axis, or of two, or is not
+            an axis of its grid, with every one which is not.
+        """
+        scene = self.coordinates_scene
+        sensor = self.coordinates_sensor
+
+        wavelengths = {"coordinates_scene": scene.wavelength}
+        if sensor.wavelength is not scene.wavelength:
+            wavelengths["coordinates_sensor"] = sensor.wavelength
+
+        # each field, the number of axes which it names, and the coordinates
+        # of each grid which should have them
+        cases = (
+            ("axis_wavelength", 1, "wavelengths", wavelengths),
+            ("axis_scene_xy", 2, "positions", dict(coordinates_scene=scene.position)),
+            (
+                "axis_sensor_xy",
+                2,
+                "positions",
+                dict(coordinates_sensor=sensor.position),
+            ),
+        )
+
+        messages = []
+        for name, num, component, grids in cases:
+            axis = getattr(self, name)
+
+            named = (axis,) if num == 1 else axis
+            if not (
+                isinstance(named, (tuple, list))
+                and len(named) == num
+                and all(isinstance(ax, str) for ax in named)
+            ):
+                kind = "the name of an axis" if num == 1 else "the names of two axes"
+                messages.append(f"`{name}` is {axis!r}, but it should be {kind}.")
+                continue
+
+            for grid, coordinates in grids.items():
+                axes = tuple(na.shape(coordinates))
+                missing = " or ".join(repr(ax) for ax in named if ax not in axes)
+                if missing:
+                    messages.append(
+                        f"`{name}` is {axis!r}, but the {component} of `{grid}` "
+                        f"have no axis {missing}: their axes are {axes}."
+                    )
+
+        if messages:
+            raise ValueError(" ".join(messages))
+
     def _values_scene(
         self,
         scene: na.AbstractScalar | na.AbstractFunctionArray,
@@ -574,6 +646,8 @@ class AbstractInstrument(
         which takes a scene: they should be the wavelengths and the
         positions of :attr:`coordinates_scene`, to within
         :attr:`_tolerance_coordinates`, in a spectral or a Doppler vector.
+        So are the axes which this instrument names, see :meth:`_check_axes`,
+        whether the scene is given with its coordinates or not.
 
         Parameters
         ----------
@@ -587,9 +661,12 @@ class AbstractInstrument(
         Raises
         ------
         ValueError
-            If the scene is given with other coordinates than
+            If this instrument names an axis wrongly, see :meth:`_check_axes`,
+            or if the scene is given with other coordinates than
             :attr:`coordinates_scene`.
         """
+        self._check_axes()
+
         if not isinstance(scene, na.AbstractFunctionArray):
             return scene
 
@@ -620,6 +697,9 @@ class AbstractInstrument(
         The wavelengths of integrated images are the edges of their band,
         and are not compared, so their coordinates can be any vector which
         has positions.
+        The axes which this instrument names are checked here too, see
+        :meth:`_check_axes`, whether the images are given with their
+        coordinates or not.
 
         Parameters
         ----------
@@ -635,9 +715,12 @@ class AbstractInstrument(
         Raises
         ------
         ValueError
-            If the images are given with other coordinates than those of
+            If this instrument names an axis wrongly, see :meth:`_check_axes`,
+            or if the images are given with other coordinates than those of
             :attr:`coordinates_sensor`.
         """
+        self._check_axes()
+
         if not isinstance(image, na.AbstractFunctionArray):
             return image
 
@@ -1285,6 +1368,7 @@ class AbstractLinearInstrument(
         dtype
             The precision of the matrices and of the arrays they act on.
         """
+        self._check_axes()
 
         axis_channel = self._axis_channel
         axis_wavelength = self.axis_wavelength

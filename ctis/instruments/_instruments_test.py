@@ -3580,6 +3580,128 @@ def test_axis_line_unknown(
         a._operators()
 
 
+@pytest.mark.parametrize(
+    argnames="a,kwargs,messages",
+    argvalues=[
+        (
+            instrument_ideal,
+            dict(axis_wavelength="velocity"),
+            [
+                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
+                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
+            ],
+        ),
+        (
+            instrument_ideal,
+            dict(
+                coordinates_sensor=na.DopplerPositionalVectorArray.from_velocity(
+                    velocity=na.linspace(-500, 500, axis="velocity", num=21)
+                    * u.km
+                    / u.s,
+                    wavelength_rest=wavelength_rest,
+                    position=position_sensor,
+                ),
+            ),
+            ["the wavelengths of `coordinates_sensor` have no axis 'wavelength'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_scene_xy=("scene_x", "y")),
+            ["the positions of `coordinates_scene` have no axis 'y'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_sensor_xy=("x", "y")),
+            ["the positions of `coordinates_sensor` have no axis 'x' or 'y'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_wavelength="velocity", axis_scene_xy=("x", "y")),
+            [
+                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
+                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
+                "the positions of `coordinates_scene` have no axis 'x' or 'y'",
+            ],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_wavelength=("wavelength",)),
+            ["`axis_wavelength` is ('wavelength',), but it should be the name of"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_scene_xy="scene_x", axis_sensor_xy=("sensor_x",)),
+            [
+                "`axis_scene_xy` is 'scene_x', but it should be the names of two",
+                "`axis_sensor_xy` is ('sensor_x',), but it should be the names of",
+            ],
+        ),
+        # the wavelengths of the sensor are those of the scene, and are not
+        # reported again
+        (
+            _instrument_optika(),
+            dict(axis_wavelength="velocity"),
+            ["the wavelengths of `coordinates_scene` have no axis 'velocity'"],
+        ),
+        (
+            _instrument_optika(),
+            dict(axis_scene_xy=("x", "y")),
+            ["the positions of `coordinates_scene` have no axis 'x' or 'y'"],
+        ),
+    ],
+    ids=[
+        "ideal, wavelength",
+        "ideal, wavelength of the sensor",
+        "ideal, scene",
+        "ideal, sensor",
+        "ideal, several",
+        "ideal, wavelength not a name",
+        "ideal, not pairs",
+        "optika, wavelength",
+        "optika, scene",
+    ],
+)
+@pytest.mark.parametrize("integrate", [True, False])
+def test_axes_unknown(
+    a: ctis.instruments.AbstractLinearInstrument,
+    kwargs: dict,
+    messages: list[str],
+    integrate: bool,
+) -> None:
+    """
+    An instrument which names an axis wrongly, as something other than an
+    axis name or a pair of them, or as an axis that its grids do not have,
+    says which axis, and which grid, whichever of its methods is called, and
+    says so of every such axis at once, and of no other.
+    """
+    scene = _scene(a)
+    image = a.image(scene, integrate=integrate, noise=False)
+
+    a = dataclasses.replace(a, **kwargs)
+
+    errors = []
+
+    # the scene and the images with their coordinates, which are those of
+    # grids which the instrument may no longer have, and without them
+    for given_scene, given_image in ((scene, image), (scene.outputs, image.outputs)):
+        with pytest.raises(ValueError) as error:
+            a.image(given_scene, integrate=integrate, noise=False)
+        errors.append(error.value)
+
+        with pytest.raises(ValueError) as error:
+            a.backproject(given_image, integrate=integrate)
+        errors.append(error.value)
+
+    with pytest.raises(ValueError) as error:
+        a._operators()
+    errors.append(error.value)
+
+    for error in errors:
+        for message in messages:
+            assert message in str(error)
+        assert str(error).count("`axis_") == len(messages)
+
+
 def test_image_lines() -> None:
     """
     The image of a scene of several spectral lines is the sum of the images
