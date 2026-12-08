@@ -564,45 +564,72 @@ class AbstractInstrument(
 
     def _check_axes(self) -> None:
         """
-        Check that the axes which this instrument names are axes of its
-        grids: :attr:`axis_wavelength` of the wavelengths of
+        Check the axes which this instrument names: :attr:`axis_wavelength`
+        should be the name of an axis of the wavelengths of
         :attr:`coordinates_scene` and of those of :attr:`coordinates_sensor`,
-        :attr:`axis_scene_xy` of the positions of :attr:`coordinates_scene`,
-        and :attr:`axis_sensor_xy` of the positions of
-        :attr:`coordinates_sensor`.
+        :attr:`axis_scene_xy` the names of two axes of the positions of
+        :attr:`coordinates_scene`, and :attr:`axis_sensor_xy` the names of
+        two axes of the positions of :attr:`coordinates_sensor`.
+
+        A sensor whose wavelengths are those of the scene, the same array, as
+        those of :class:`OptikaInstrument` are, is not checked again, so that
+        a wrong :attr:`axis_wavelength` is reported once, of the scene.
 
         Every method which takes a scene or images reads them through
         :meth:`_values_scene` or :meth:`_values_image`, and the matrices are
         assembled by :meth:`_operators_new`, which all call this first, so an
-        instrument which names an axis that its grids do not have raises the
-        same error from each of them, which names the axis, before anything
-        is computed along it.
+        instrument which names an axis wrongly raises the same error from
+        each of them, which names the axis, before anything is computed
+        along it.
 
         Raises
         ------
         ValueError
-            If any of those axes is not an axis of its grid, with every one
-            which is not.
+            If any of those is not the name of one axis, or of two, or is not
+            an axis of its grid, with every one which is not.
         """
+        scene = self.coordinates_scene
+        sensor = self.coordinates_sensor
+
+        wavelengths = {"coordinates_scene": scene.wavelength}
+        if sensor.wavelength is not scene.wavelength:
+            wavelengths["coordinates_sensor"] = sensor.wavelength
+
+        # each field, the number of axes which it names, and the coordinates
+        # of each grid which should have them
         cases = (
-            ("axis_wavelength", "coordinates_scene", "wavelength"),
-            ("axis_wavelength", "coordinates_sensor", "wavelength"),
-            ("axis_scene_xy", "coordinates_scene", "position"),
-            ("axis_sensor_xy", "coordinates_sensor", "position"),
+            ("axis_wavelength", 1, "wavelengths", wavelengths),
+            ("axis_scene_xy", 2, "positions", dict(coordinates_scene=scene.position)),
+            (
+                "axis_sensor_xy",
+                2,
+                "positions",
+                dict(coordinates_sensor=sensor.position),
+            ),
         )
 
         messages = []
-        for name, grid, component in cases:
+        for name, num, component, grids in cases:
             axis = getattr(self, name)
-            coordinates = getattr(getattr(self, grid), component)
-            axes = tuple(na.shape(coordinates))
-            named = (axis,) if isinstance(axis, str) else tuple(axis)
-            missing = " or ".join(repr(ax) for ax in named if ax not in axes)
-            if missing:
-                messages.append(
-                    f"`{name}` is {axis!r}, but the {component}s of `{grid}` "
-                    f"have no axis {missing}: their axes are {axes}."
-                )
+
+            named = (axis,) if num == 1 else axis
+            if not (
+                isinstance(named, (tuple, list))
+                and len(named) == num
+                and all(isinstance(ax, str) for ax in named)
+            ):
+                kind = "the name of an axis" if num == 1 else "the names of two axes"
+                messages.append(f"`{name}` is {axis!r}, but it should be {kind}.")
+                continue
+
+            for grid, coordinates in grids.items():
+                axes = tuple(na.shape(coordinates))
+                missing = " or ".join(repr(ax) for ax in named if ax not in axes)
+                if missing:
+                    messages.append(
+                        f"`{name}` is {axis!r}, but the {component} of `{grid}` "
+                        f"have no axis {missing}: their axes are {axes}."
+                    )
 
         if messages:
             raise ValueError(" ".join(messages))
@@ -634,7 +661,7 @@ class AbstractInstrument(
         Raises
         ------
         ValueError
-            If this instrument names an axis which its grids do not have,
+            If this instrument names an axis wrongly, see :meth:`_check_axes`,
             or if the scene is given with other coordinates than
             :attr:`coordinates_scene`.
         """
@@ -688,7 +715,7 @@ class AbstractInstrument(
         Raises
         ------
         ValueError
-            If this instrument names an axis which its grids do not have,
+            If this instrument names an axis wrongly, see :meth:`_check_axes`,
             or if the images are given with other coordinates than those of
             :attr:`coordinates_sensor`.
         """

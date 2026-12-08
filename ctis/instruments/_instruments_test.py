@@ -3624,12 +3624,24 @@ def test_axis_line_unknown(
             ],
         ),
         (
+            instrument_ideal,
+            dict(axis_wavelength=("wavelength",)),
+            ["`axis_wavelength` is ('wavelength',), but it should be the name of"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_scene_xy="scene_x", axis_sensor_xy=("sensor_x",)),
+            [
+                "`axis_scene_xy` is 'scene_x', but it should be the names of two",
+                "`axis_sensor_xy` is ('sensor_x',), but it should be the names of",
+            ],
+        ),
+        # the wavelengths of the sensor are those of the scene, and are not
+        # reported again
+        (
             _instrument_optika(),
             dict(axis_wavelength="velocity"),
-            [
-                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
-                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
-            ],
+            ["the wavelengths of `coordinates_scene` have no axis 'velocity'"],
         ),
         (
             _instrument_optika(),
@@ -3643,6 +3655,8 @@ def test_axis_line_unknown(
         "ideal, scene",
         "ideal, sensor",
         "ideal, several",
+        "ideal, wavelength not a name",
+        "ideal, not pairs",
         "optika, wavelength",
         "optika, scene",
     ],
@@ -3655,27 +3669,37 @@ def test_axes_unknown(
     integrate: bool,
 ) -> None:
     """
-    An instrument which names an axis that its grids do not have says which
-    axis, and which grid, whichever of its methods is called, and says so of
-    every such axis at once.
+    An instrument which names an axis wrongly, as something other than an
+    axis name or a pair of them, or as an axis that its grids do not have,
+    says which axis, and which grid, whichever of its methods is called, and
+    says so of every such axis at once, and of no other.
     """
     scene = _scene(a)
     image = a.image(scene, integrate=integrate, noise=False)
 
     a = dataclasses.replace(a, **kwargs)
 
-    with pytest.raises(ValueError) as error_image:
-        a.image(scene.outputs, integrate=integrate, noise=False)
+    errors = []
 
-    with pytest.raises(ValueError) as error_backproject:
-        a.backproject(image.outputs, integrate=integrate)
+    # the scene and the images with their coordinates, which are those of
+    # grids which the instrument may no longer have, and without them
+    for given_scene, given_image in ((scene, image), (scene.outputs, image.outputs)):
+        with pytest.raises(ValueError) as error:
+            a.image(given_scene, integrate=integrate, noise=False)
+        errors.append(error.value)
 
-    with pytest.raises(ValueError) as error_operators:
+        with pytest.raises(ValueError) as error:
+            a.backproject(given_image, integrate=integrate)
+        errors.append(error.value)
+
+    with pytest.raises(ValueError) as error:
         a._operators()
+    errors.append(error.value)
 
-    for error in (error_image, error_backproject, error_operators):
+    for error in errors:
         for message in messages:
-            assert message in str(error.value)
+            assert message in str(error)
+        assert str(error).count("`axis_") == len(messages)
 
 
 def test_image_lines() -> None:
