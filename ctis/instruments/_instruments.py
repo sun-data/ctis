@@ -1725,6 +1725,132 @@ class AbstractLinearInstrument(
         ValueError
             If this instrument cannot be expressed as a pair of sparse
             matrices.
+
+        Examples
+        --------
+
+        Express a small ideal instrument as a pair of :mod:`scipy` sparse
+        matrices.
+
+        .. jupyter-execute::
+
+            import numpy as np
+            import scipy.io
+            import scipy.sparse
+            import astropy.units as u
+            import named_arrays as na
+            import ctis
+
+            # Define a small ideal instrument with two channels.
+            wavelength_rest = 171 * u.AA
+            velocity = na.linspace(-100, 100, axis="wavelength", num=5) * u.km / u.s
+            coordinates_scene = na.DopplerPositionalVectorArray.from_velocity(
+                velocity=velocity,
+                wavelength_rest=wavelength_rest,
+                position=na.Cartesian2dVectorLinearSpace(
+                    start=-8 * u.arcsec,
+                    stop=8 * u.arcsec,
+                    axis=na.Cartesian2dVectorArray("scene_x", "scene_y"),
+                    num=17,
+                ),
+            )
+            coordinates_sensor = na.DopplerPositionalVectorArray.from_velocity(
+                velocity=velocity,
+                wavelength_rest=wavelength_rest,
+                position=na.Cartesian2dVectorArray(
+                    x=na.arange(0, 25, axis="sensor_x") * u.pix,
+                    y=na.arange(0, 17, axis="sensor_y") * u.pix,
+                ),
+            )
+            angle = na.linspace(0, 180, axis="channel", num=2, endpoint=False) * u.deg
+            instrument = ctis.instruments.IdealInstrument(
+                area_effective=1 * u.cm**2,
+                timedelta_exposure=1 * u.s,
+                plate_scale=1 * u.arcsec / u.pix,
+                dispersion=50 * u.mAA / u.pix,
+                angle=angle,
+                wavelength_ref=wavelength_rest,
+                position_ref=na.Cartesian2dVectorArray(12, 8) * u.pix,
+                coordinates_scene=coordinates_scene,
+                coordinates_sensor=coordinates_sensor,
+                channel=angle,
+                axis_channel="channel",
+                axis_wavelength="wavelength",
+                axis_scene_xy=("scene_x", "scene_y"),
+                axis_sensor_xy=("sensor_x", "sensor_y"),
+            )
+
+            # Express the instrument as a pair of sparse matrices.
+            matrices = instrument.matrices()
+
+            # The matrix of the forward model is a scipy sparse array.
+            matrices.forward
+
+        Flatten a scene into a vector, in the unit of the scene of the
+        matrices and with its axes in the order of
+        :attr:`~ctis.instruments.InstrumentMatrices.shape_scene`, and image it
+        with the matrix of the forward model.
+        These are the images which :meth:`image` computes, flattened, to
+        within rounding.
+
+        .. jupyter-execute::
+
+            scene = ctis.scenes.gaussians(instrument.coordinates_scene)
+
+            x = scene.outputs.ndarray_aligned(tuple(matrices.shape_scene))
+            x = x.to_value(matrices.unit_scene).reshape(-1)
+
+            y = matrices.forward @ x
+
+            images = instrument.image(scene, noise=False)
+            images = images.outputs.ndarray_aligned(tuple(matrices.shape_images))
+            images = images.to_value(matrices.unit_images).reshape(-1)
+
+            np.abs(y - images).max() / images.max()
+
+        Save each matrix to a file of :mod:`scipy`'s own, which
+        :func:`scipy.sparse.load_npz` reads back.
+        Such a file holds the matrix alone, without the noise model, the grids
+        or the units.
+
+        .. jupyter-execute::
+
+            scipy.sparse.save_npz("forward.npz", matrices.forward)
+            scipy.sparse.save_npz("backward.npz", matrices.backward)
+
+            scipy.sparse.load_npz("forward.npz")
+
+        Save both matrices to a MATLAB file with :func:`scipy.io.savemat`,
+        which MATLAB loads as sparse matrices.
+        The version of the format which it writes holds no variable larger than
+        2 GB.
+
+        .. jupyter-execute::
+
+            scipy.io.savemat(
+                "instrument.mat",
+                dict(A=matrices.forward, B=matrices.backward),
+            )
+
+        To keep the noise model, the grids and the units with the matrices,
+        save them all to one HDF5 file with
+        :meth:`~ctis.instruments.InstrumentMatrices.save`, which
+        :doc:`/formats/instrument-matrices` describes, and which
+        :doc:`/tutorials/export` reads with :mod:`h5py` and :mod:`scipy`
+        alone.
+
+        .. jupyter-execute::
+
+            matrices.save("instrument.h5")
+
+        .. jupyter-execute::
+            :hide-code:
+            :hide-output:
+
+            import pathlib
+
+            for path in ["forward.npz", "backward.npz", "instrument.mat", "instrument.h5"]:
+                pathlib.Path(path).unlink()
         """
         operators = self._operators(dtype)
         if operators is None:
