@@ -50,6 +50,10 @@ Features
   which maps the spectral radiance of a scene to the electrons measured by the sensor,
   optionally with the uncertainty of each pixel,
   and its transpose, :meth:`~ctis.instruments.AbstractInstrument.backproject`.
+- :meth:`~ctis.instruments.AbstractLinearInstrument.matrices`,
+  a linear instrument as a pair of sparse :mod:`scipy` matrices, with its noise model and its grids,
+  which :meth:`~ctis.instruments.InstrumentMatrices.save` saves to an HDF5 file that codes other
+  than :mod:`ctis` can read, see :doc:`formats/instrument-matrices`.
 - :meth:`~ctis.instruments.AbstractInstrument.snr`,
   the signal-to-noise ratio of the line profile in every pixel of a scene,
   as if that pixel were alone in the scene.
@@ -229,6 +233,17 @@ Step-by-step examples of how to use this package.
     tutorials/ideal-instrument
     tutorials/simple-mart
     tutorials/psf-mart
+    tutorials/export
+
+File Formats
+============
+
+Descriptions of the files which this package writes, for codes other than :mod:`ctis` to read.
+
+.. toctree::
+    :maxdepth: 1
+
+    formats/instrument-matrices
 
 Talks
 =====

@@ -8,10 +8,12 @@ from ._instruments import (
     IdealInstrument,
     OptikaInstrument,
 )
+from ._matrices import InstrumentMatrices
 
 __all__ = [
     "AbstractInstrument",
     "AbstractLinearInstrument",
     "IdealInstrument",
     "OptikaInstrument",
+    "InstrumentMatrices",
 ]

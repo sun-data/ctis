@@ -2,8 +2,10 @@ import numpy as np
 from typing import Any, Callable, ClassVar
 import abc
 import math
+import datetime
 import functools
 import dataclasses
+import importlib.metadata
 import astropy.units as u
 import astropy.constants
 import named_arrays as na
@@ -20,6 +22,7 @@ from ._operators import (
     unit_weights,
     vertices,
 )
+from ._matrices import InstrumentMatrices, fold_backward, fold_forward
 
 __all__ = [
     "AbstractInstrument",
@@ -1679,6 +1682,93 @@ class AbstractLinearInstrument(
         result = result.reshape(result.shape[:~0] + tuple(shape_frames.values()))
 
         return na.ScalarArray(result, axes=(*axes, *shape_frames))
+
+    def matrices(
+        self,
+        dtype: type = np.float64,
+        backward: bool = True,
+    ) -> InstrumentMatrices:
+        """
+        This instrument as a pair of sparse matrices, with its noise model
+        and its grids, for codes other than :mod:`ctis` to use.
+
+        The matrices are those which the inverters iterate on, with the
+        factors around them folded into their entries, as :mod:`scipy`
+        arrays in compressed sparse row form, see
+        :class:`~ctis.instruments.InstrumentMatrices`.
+        Their images are those of :meth:`image` for a scene which is nowhere
+        negative, and their backprojection is that of :meth:`backproject`.
+        :meth:`~ctis.instruments.InstrumentMatrices.save` saves them to a
+        file which any language with a library for HDF5 can read.
+
+        If nothing has assembled the matrices of this instrument in `dtype`
+        yet, this does, as an inversion would, and they are kept for the
+        next one, in place of any kept in the other precision.
+
+        Parameters
+        ----------
+        dtype
+            The precision of the entries of the matrices,
+            :obj:`numpy.float64` or :obj:`numpy.float32`.
+        backward
+            Whether to include the matrix of the backprojection, which has
+            as many entries as that of the forward model.
+            An inversion which only needs the forward model and its exact
+            transpose, such as one by gradient descent, can leave it out.
+
+        Raises
+        ------
+        ValueError
+            If this instrument cannot be expressed as a pair of sparse
+            matrices.
+        """
+        operators = self._operators(dtype)
+        if operators is None:
+            reason = self._operators_reason(dtype)
+            raise ValueError(
+                f"This instrument cannot be expressed as a pair of sparse "
+                f"matrices: {reason}."
+            )
+
+        # copies of the factors of the operators, which are kept for the
+        # inverters, so that changing the matrices in place leaves them be,
+        # and the pixels which the instrument models, for every pixel if it
+        # models them all
+        where = operators.where
+        if where is None:
+            where = np.ones((1,) * len(operators.shape_images), dtype=bool)
+
+        energy = operators.energy
+        if energy is not None:
+            energy = energy[..., 0].copy()
+
+        # what the matrices were computed from, which is saved with them
+        created = datetime.datetime.now(datetime.timezone.utc)
+        metadata = dict(
+            instrument=f"{type(self).__module__}.{type(self).__qualname__}",
+            created=created.isoformat(timespec="seconds"),
+        )
+        for package in ("ctis", "named-arrays", "optika", "regridding"):
+            metadata[package] = importlib.metadata.version(package)
+
+        return InstrumentMatrices(
+            forward=fold_forward(operators),
+            backward=fold_backward(operators) if backward else None,
+            vmr=operators.vmr.copy(),
+            variance_read=operators.variance_read.copy(),
+            where=where.copy(),
+            shape_channel=operators.shape_channel,
+            shape_scene=operators.shape_scene,
+            shape_sensor=operators.shape_sensor,
+            unit_scene=operators.unit_scene,
+            unit_images=operators.unit_images,
+            coordinates_scene=self.coordinates_scene.spectral_positional,
+            position_sensor=self.coordinates_sensor.position,
+            channel=self.channel,
+            shape_line=operators.shape_line,
+            energy=energy,
+            metadata=metadata,
+        )
 
 
 @dataclasses.dataclass

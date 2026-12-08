@@ -1,0 +1,889 @@
+"""
+A linear instrument as a pair of sparse matrices, which can be saved to a
+file that codes other than :mod:`ctis` can read.
+"""
+
+from typing import Any, ClassVar
+import os
+import math
+import dataclasses
+import numpy as np
+import scipy.sparse
+import h5py
+import astropy.units as u
+import named_arrays as na
+from ._operators import Operators
+
+__all__ = [
+    "InstrumentMatrices",
+    "fold_backward",
+    "fold_forward",
+]
+
+
+def _gather(
+    a: np.ndarray,
+    shape: tuple[int, ...],
+    index: np.ndarray,
+) -> np.ndarray:
+    """
+    The elements of an array, broadcast to a shape, at flat indices into
+    that shape, without the broadcast array being made.
+
+    Parameters
+    ----------
+    a
+        The array, which broadcasts against `shape`.
+    shape
+        The shape that the indices are flat indices into.
+    index
+        The flat indices, in row-major order.
+    """
+    return np.broadcast_to(a, shape)[np.unravel_index(index, shape)]
+
+
+def _rows(indptr: np.ndarray) -> np.ndarray:
+    """
+    The row of every entry of a matrix in compressed sparse row form.
+
+    Parameters
+    ----------
+    indptr
+        Where each row of the matrix starts among its entries.
+    """
+    counts = np.diff(indptr)
+    return np.repeat(np.arange(counts.size), counts)
+
+
+def _pixel(
+    index: np.ndarray,
+    num_line: int,
+    num_pixel: int,
+) -> np.ndarray:
+    """
+    The pixel of each channel which flat indices into the images of each
+    line of the operators of an instrument point to, as flat indices into
+    the images of the channels.
+
+    Parameters
+    ----------
+    index
+        Flat indices into an array with an axis for the channels, one for
+        the lines and one for the pixels.
+    num_line
+        The number of lines.
+    num_pixel
+        The number of pixels of each channel.
+    """
+    return (index // (num_line * num_pixel)) * num_pixel + index % num_pixel
+
+
+def fold_forward(operators: Operators) -> scipy.sparse.csr_array:
+    """
+    The matrix of the forward model of an instrument, with the factors
+    around it folded into its entries, which takes a scene to the signal of
+    every pixel of every channel.
+
+    The matrix of the operators takes a scene for each channel, and keeps
+    what each spectral line brings to a pixel apart, so that each line can
+    have a gain of its own.
+    This one takes one scene, which the channels share, and sums the lines
+    into the signal, each with its gain.
+    It has no entries for the pixels which the instrument does not model.
+
+    Parameters
+    ----------
+    operators
+        The operators of the instrument.
+    """
+    matrix = operators.forward
+
+    dims_channel = tuple(operators.shape_channel.values())
+    dims_line = tuple(operators.shape_line.values())
+    dims_scene = tuple(operators.shape_scene.values())
+    dims_images = tuple(operators.shape_images.values())
+
+    num_line = operators.num_line
+    num_pixel = math.prod(operators.shape_sensor.values())
+    num_voxel = math.prod(dims_scene)
+
+    # the rows of the matrix are the pixels of each channel and each line,
+    # and its columns are the voxels of each channel
+    rows = _rows(matrix.indptr)
+    columns = matrix.indices
+    pixel = _pixel(rows, num_line=num_line, num_pixel=num_pixel)
+
+    gain = _gather(operators.gain, dims_channel + dims_line, rows // num_pixel)
+    scale = _gather(operators.scale[..., 0], dims_channel + dims_scene, columns)
+    data = matrix.data * gain * scale
+
+    kept = slice(None)
+    if operators.where is not None:
+        kept = _gather(operators.where, dims_images, pixel)
+
+    result = scipy.sparse.coo_array(
+        (data[kept], (pixel[kept], columns[kept] % num_voxel)),
+        shape=(math.prod(dims_images), num_voxel),
+    )
+    result = result.tocsr()
+    result.eliminate_zeros()
+
+    return result
+
+
+def fold_backward(operators: Operators) -> scipy.sparse.csr_array:
+    """
+    The matrix of the backprojection of an instrument, with the factors
+    around it folded into its entries, which takes the images of every
+    channel to a scene for each channel.
+
+    The matrix of the operators takes the images for each spectral line,
+    which are the same for every line.
+    This one takes them once.
+    It takes nothing from the pixels which the instrument does not model.
+
+    Parameters
+    ----------
+    operators
+        The operators of the instrument.
+    """
+    matrix = operators.backward
+
+    dims_channel = tuple(operators.shape_channel.values())
+    dims_scene = tuple(operators.shape_scene.values())
+    dims_images = tuple(operators.shape_images.values())
+
+    num_line = operators.num_line
+    num_pixel = math.prod(operators.shape_sensor.values())
+
+    # the rows of the matrix are the voxels of each channel, and its columns
+    # are the pixels of each channel and each line
+    rows = _rows(matrix.indptr)
+    pixel = _pixel(matrix.indices, num_line=num_line, num_pixel=num_pixel)
+
+    scale = operators.scale_backproject[..., 0]
+    scale = _gather(scale, dims_channel + dims_scene, rows)
+    data = matrix.data * scale
+
+    kept = slice(None)
+    if operators.where is not None:
+        kept = _gather(operators.where, dims_images, pixel)
+
+    result = scipy.sparse.coo_array(
+        (data[kept], (rows[kept], pixel[kept])),
+        shape=(matrix.indptr.size - 1, math.prod(dims_images)),
+    )
+    result = result.tocsr()
+    result.eliminate_zeros()
+
+    return result
+
+
+def _strings(values: Any) -> np.ndarray:
+    """
+    Strings as an array of the variable-length strings of HDF5.
+
+    Parameters
+    ----------
+    values
+        A string, or an array of them.
+    """
+    return np.asarray(values, dtype=object).astype(h5py.string_dtype())
+
+
+def _write(
+    group: h5py.Group,
+    name: str,
+    values: Any,
+    axes: tuple[str, ...],
+    unit: None | u.UnitBase = None,
+) -> h5py.Dataset:
+    """
+    Write an array to a dataset of an HDF5 file, with the names of its axes
+    and its unit as attributes of the dataset.
+
+    Parameters
+    ----------
+    group
+        The group to write the dataset to.
+    name
+        The name of the dataset.
+    values
+        The values of the array, without a unit.
+    axes
+        The names of the axes of the array.
+    unit
+        The unit of the array, or :obj:`None` for a dimensionless one.
+    """
+    values = np.asarray(values)
+    if values.dtype.kind in "OSU":
+        values = _strings(values)
+
+    # an array of any size is compressed, which a scalar cannot be
+    kwargs = dict()
+    if values.size > 1:
+        kwargs = dict(compression="gzip", shuffle=True)
+
+    result = group.create_dataset(name, data=values, **kwargs)
+    result.attrs["axes"] = _strings(axes)
+    result.attrs["unit"] = "" if unit is None else unit.to_string()
+
+    return result
+
+
+def _read(dataset: h5py.Dataset) -> tuple[np.ndarray, tuple[str, ...], u.UnitBase]:
+    """
+    An array written by :func:`_write`, with the names of its axes and its
+    unit.
+
+    Parameters
+    ----------
+    dataset
+        The dataset which holds the array.
+    """
+    if h5py.check_string_dtype(dataset.dtype) is not None:
+        values = np.asarray(dataset.asstr()[()], dtype=str)
+    else:
+        values = dataset[()]
+
+    axes = tuple(str(ax) for ax in dataset.attrs["axes"])
+    unit = u.Unit(dataset.attrs["unit"])
+
+    return values, axes, unit
+
+
+def _write_named(group: h5py.Group, name: str, a: Any) -> None:
+    """
+    Write a named array of scalars to a dataset of an HDF5 file, see
+    :func:`_write`.
+
+    Parameters
+    ----------
+    group
+        The group to write the dataset to.
+    name
+        The name of the dataset.
+    a
+        The array, or anything which can be converted to one, such as a
+        string.
+    """
+    a = na.as_named_array(a)
+    if not isinstance(a, na.AbstractScalarArray):
+        raise TypeError(
+            f"`{name}` should be an array of scalars or strings, but it is a "
+            f"`{type(a).__name__}`."
+        )
+
+    a = a.explicit
+    values = a.ndarray
+
+    unit = None
+    if isinstance(values, u.Quantity):
+        unit = values.unit
+        values = values.value
+
+    _write(group, name, values, axes=a.axes, unit=unit)
+
+
+def _read_named(dataset: h5py.Dataset) -> na.ScalarArray:
+    """
+    A named array of scalars written by :func:`_write_named`.
+
+    Parameters
+    ----------
+    dataset
+        The dataset which holds the array.
+    """
+    values, axes, unit = _read(dataset)
+
+    if values.dtype.kind != "U" and unit != u.dimensionless_unscaled:
+        values = values << unit
+
+    return na.ScalarArray(values, axes=axes)
+
+
+def _write_matrix(
+    group: h5py.Group,
+    name: str,
+    matrix: scipy.sparse.csr_array,
+    axes_rows: tuple[str, ...],
+    axes_columns: tuple[str, ...],
+    unit: u.UnitBase,
+) -> None:
+    """
+    Write a matrix in compressed sparse row form to a group of an HDF5
+    file, as its three arrays.
+
+    Parameters
+    ----------
+    group
+        The group to write the matrix to.
+    name
+        The name of the group of the matrix.
+    matrix
+        The matrix.
+    axes_rows
+        The axes which the rows of the matrix are flattened from.
+    axes_columns
+        The axes which the columns of the matrix are flattened from.
+    unit
+        The unit of the entries of the matrix.
+    """
+    result = group.create_group(name)
+    result.attrs["shape"] = np.array(matrix.shape, dtype=np.int64)
+    result.attrs["axes_rows"] = _strings(axes_rows)
+    result.attrs["axes_columns"] = _strings(axes_columns)
+    result.attrs["unit"] = unit.to_string()
+
+    kwargs = dict(compression="gzip", shuffle=True)
+    result.create_dataset("indptr", data=matrix.indptr, **kwargs)
+    result.create_dataset("indices", data=matrix.indices, **kwargs)
+    result.create_dataset("data", data=matrix.data, **kwargs)
+
+
+def _read_matrix(group: h5py.Group) -> scipy.sparse.csr_array:
+    """
+    A matrix written by :func:`_write_matrix`.
+
+    Parameters
+    ----------
+    group
+        The group which holds the matrix.
+    """
+    shape = tuple(int(num) for num in group.attrs["shape"])
+    return scipy.sparse.csr_array(
+        (group["data"][()], group["indices"][()], group["indptr"][()]),
+        shape=shape,
+    )
+
+
+def _shape(attrs: h5py.AttributeManager, name: str) -> dict[str, int]:
+    """
+    The axes and the lengths along them which the attributes of an HDF5
+    file give as ``axes_<name>`` and ``shape_<name>``.
+
+    Parameters
+    ----------
+    attrs
+        The attributes.
+    name
+        What the attributes are named after.
+    """
+    axes = attrs[f"axes_{name}"]
+    shape = attrs[f"shape_{name}"]
+    return {str(ax): int(num) for ax, num in zip(axes, shape)}
+
+
+@dataclasses.dataclass(eq=False)
+class InstrumentMatrices:
+    r"""
+    A linear instrument as a pair of sparse matrices, one for its forward
+    model and one for its backprojection, with its noise model and its
+    grids, which can be used without :mod:`ctis`.
+
+    These are made by
+    :meth:`~ctis.instruments.AbstractLinearInstrument.matrices`, and are
+    saved to a file by :meth:`save`, which any language with a library for
+    HDF5 can read.
+    :doc:`/formats/instrument-matrices` describes the file.
+
+    The forward model is the matrix :attr:`forward`, :math:`A`, which takes
+    the spectral radiance :math:`x` of every voxel of a scene to the signal
+    :math:`y` of every pixel of every channel,
+
+    .. math::
+
+        y = A x,
+
+    for a scene which is nowhere negative.
+    :meth:`image` keeps the signal of a pixel from being negative, as the
+    instrument does, so the two differ for a scene which is negative
+    somewhere.
+
+    The variance of the noise of the pixel :math:`i` of the channel
+    :math:`c` is
+
+    .. math::
+
+        \sigma_{ci}^2 = \sum_l F_{cl} \, (A_l x_l)_{ci} + R_{ci},
+
+    where :math:`A_l` is the columns of :math:`A` for the voxels of the
+    spectral line :math:`l`, :math:`x_l` is the radiance of those voxels,
+    :math:`F` is :attr:`vmr`, the variance of the shot noise of a channel
+    for each unit of the signal of each line, and :math:`R` is
+    :attr:`variance_read`.
+    For a scene of one line, it is :math:`F_c y_{ci} + R_{ci}`.
+
+    The pixels which the instrument does not model, where :attr:`where` is
+    false, have neither signal nor noise: :math:`A` has no entries for
+    them, and their variance is zero.
+
+    The backprojection is the matrix :attr:`backward`, :math:`B`, which
+    spreads the signal of every pixel of each channel evenly over the voxels
+    which could have contributed to it, and gives a scene for each channel,
+
+    .. math::
+
+        b = B y.
+
+    It is the transpose of :math:`A` normalized to conserve flux, which is
+    what :class:`~ctis.inverters.MartInverter` iterates on, and not the
+    exact transpose, :math:`A^T`, which gradient methods need, and which is
+    ``forward.T``.
+    It takes nothing from the pixels which the instrument does not model.
+
+    Every array is flattened in row-major order, the last axis varying
+    fastest: a scene from the axes of :attr:`shape_scene`, the images from
+    those of :attr:`shape_images`, and the scene of each channel from those
+    of :attr:`shape_channel` followed by those of :attr:`shape_scene`.
+    """
+
+    format: ClassVar[str] = "ctis.instruments.InstrumentMatrices"
+    """The name of the format of the files which :meth:`save` writes."""
+
+    format_version: ClassVar[int] = 1
+    """
+    The version of the format of the files which :meth:`save` writes, which
+    changes whenever they change in a way that a reader would notice.
+    """
+
+    forward: scipy.sparse.csr_array
+    """
+    The matrix of the forward model, :math:`A`, which takes a scene in
+    units of :attr:`unit_scene` to the signal of the images in units of
+    :attr:`unit_images`.
+
+    Its rows are the pixels of every channel, flattened from the axes of
+    :attr:`shape_images`, and its columns are the voxels of the scene,
+    flattened from the axes of :attr:`shape_scene`.
+    """
+
+    backward: None | scipy.sparse.csr_array
+    """
+    The matrix of the backprojection, :math:`B`, which takes the images in
+    units of :attr:`unit_images` to a scene for each channel in units of
+    :attr:`unit_scene`, or :obj:`None` if it was left out.
+
+    Its rows are the voxels of the scene of every channel, flattened from
+    the axes of :attr:`shape_channel` followed by those of
+    :attr:`shape_scene`, and its columns are the pixels of every channel,
+    flattened from the axes of :attr:`shape_images`.
+    """
+
+    vmr: np.ndarray
+    """
+    The variance of the shot noise of a pixel for each unit of the signal
+    which each spectral line brings to it, the variance-to-mean ratio, in
+    units of :attr:`unit_images`, for each channel and each line.
+
+    It has the axes of :attr:`shape_channel` followed by that of
+    :attr:`shape_line`, each of length one if it does not vary along it.
+    """
+
+    variance_read: np.ndarray
+    """
+    The variance of the read noise of every pixel, in units of
+    :attr:`unit_images` squared.
+
+    It has the axes of :attr:`shape_images`, each of length one if it does
+    not vary along it.
+    """
+
+    where: np.ndarray
+    """
+    Whether the instrument models each pixel, as booleans.
+
+    It has the axes of :attr:`shape_images`, each of length one if it does
+    not vary along it.
+    """
+
+    shape_channel: dict[str, int]
+    """The axes of the channels of the instrument and their lengths."""
+
+    shape_scene: dict[str, int]
+    """
+    The axes of a scene and their lengths: the axis of the spectral lines,
+    if the scene has several, followed by the wavelength axis and the two
+    spatial axes.
+    """
+
+    shape_sensor: dict[str, int]
+    """The two spatial axes of an image and their lengths."""
+
+    unit_scene: u.UnitBase
+    """The unit of a scene."""
+
+    unit_images: u.UnitBase
+    """The unit of the images."""
+
+    coordinates_scene: na.SpectralPositionalVectorArray
+    """
+    The vertices of the voxels of the scene: their wavelengths and their
+    positions on the sky, with one more vertex than there are voxels along
+    the wavelength axis and the two spatial axes.
+    """
+
+    position_sensor: na.Cartesian2dVectorArray
+    """
+    The vertices of the pixels of the sensor, with one more vertex than
+    there are pixels along each of the two spatial axes.
+    """
+
+    channel: na.AbstractScalar | str
+    """The name of each channel."""
+
+    shape_line: dict[str, int] = dataclasses.field(default_factory=dict)
+    """
+    The axis of the spectral lines of a scene and its length, or an empty
+    dictionary if the scene is one band of wavelengths.
+    """
+
+    energy: None | np.ndarray = None
+    """
+    The energy of one photon of each voxel, in units of
+    :attr:`unit_energy`, if :attr:`unit_scene` is in photons and the
+    instrument takes a scene in units of energy as well, or :obj:`None`.
+
+    A scene in units of energy is divided by it before it is given to
+    :attr:`forward`, and a scene which :attr:`backward` gives is multiplied
+    by it to express it in units of energy.
+
+    It has the axes of :attr:`shape_scene`, each of length one if it does
+    not vary along it.
+    """
+
+    metadata: dict[str, str] = dataclasses.field(default_factory=dict)
+    """
+    What the matrices were computed from: the class of the instrument, when
+    they were computed, and the version of :mod:`ctis` and of each package
+    it computed them with.
+
+    Anything added here, such as the version of a model of the instrument,
+    is saved with the matrices.
+    """
+
+    unit_energy: ClassVar[u.UnitBase] = Operators.unit_energy
+    """The unit of :attr:`energy`."""
+
+    @property
+    def shape_images(self) -> dict[str, int]:
+        """
+        The axes of the images and their lengths: the axes of the channels,
+        followed by the two spatial axes.
+        """
+        return self.shape_channel | self.shape_sensor
+
+    @property
+    def num_channel(self) -> int:
+        """The total number of channels."""
+        return math.prod(self.shape_channel.values())
+
+    @property
+    def num_line(self) -> int:
+        """The number of spectral lines of a scene, one if it is one band."""
+        return math.prod(self.shape_line.values())
+
+    def _framed(
+        self,
+        values: np.ndarray,
+        shape: dict[str, int],
+        name: str,
+    ) -> tuple[np.ndarray, tuple[int, ...]]:
+        """
+        The values of a scene or of images as a plain array with one axis for
+        the elements of a frame and one for the frames, and the shape of the
+        frames.
+
+        Parameters
+        ----------
+        values
+            The values, with the axes of `shape` first, and the frames after.
+        shape
+            The axes of one frame and their lengths.
+        name
+            What the error calls the values.
+        """
+        values = np.asarray(values)
+        dims = tuple(shape.values())
+        dims_frames = values.shape[len(dims) :]
+
+        if values.shape[: len(dims)] != dims:
+            raise ValueError(
+                f"the {name} should have a shape of {dims}, for the axes "
+                f"{tuple(shape)}, followed by any axes for its frames, but its "
+                f"shape is {values.shape}"
+            )
+
+        return values.reshape(math.prod(dims), -1), dims_frames
+
+    def image(self, scene: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The images expected of a scene, without noise, and the variance of
+        their noise.
+
+        The signal of a pixel, and the variance of its shot noise, are kept
+        from being negative once they are summed over the spectral lines,
+        as the instrument keeps them.
+        Both are zero in every pixel which the instrument does not model.
+
+        Parameters
+        ----------
+        scene
+            The spectral radiance of the scene, in units of
+            :attr:`unit_scene`: an array of the shape of :attr:`shape_scene`,
+            followed by any axes for its frames, which are imaged
+            independently.
+
+        Returns
+        -------
+        images
+            The signal of every pixel, in units of :attr:`unit_images`, an
+            array of the shape of :attr:`shape_images` followed by the axes
+            of the frames.
+        variance
+            The variance of the noise of every pixel, in units of
+            :attr:`unit_images` squared, an array like `images`.
+        """
+        values, dims_frames = self._framed(scene, self.shape_scene, "scene")
+        num_channel = self.num_channel
+        num_line = self.num_line
+
+        dims_channel = tuple(self.shape_channel.values())
+        dims_images = tuple(self.shape_images.values())
+        dims_line = tuple(self.shape_line.values())
+
+        vmr = np.broadcast_to(self.vmr, dims_channel + dims_line)
+        vmr = vmr.reshape(num_channel, num_line, 1, 1)
+
+        # what each line brings to every pixel, from its own voxels
+        num_frame = values.shape[~0]
+        values_line = values.reshape(num_line, -1, num_frame)
+        signal = 0
+        shot = 0
+        for line in range(num_line):
+            values_alone = np.zeros_like(values_line)
+            values_alone[line] = values_line[line]
+            brought = self.forward @ values_alone.reshape(values.shape)
+            signal = signal + brought
+            brought = brought.reshape(num_channel, -1, num_frame)
+            shot = shot + vmr[:, line] * brought
+
+        shape = dims_images + dims_frames
+        signal = np.maximum(signal, 0).reshape(shape)
+        shot = np.maximum(shot, 0).reshape(shape)
+
+        index = (...,) + (np.newaxis,) * len(dims_frames)
+        variance_read = np.broadcast_to(self.variance_read, dims_images)[index]
+        where = np.broadcast_to(self.where, dims_images)[index]
+
+        images = np.where(where, signal, 0)
+        variance = np.where(where, shot + variance_read, 0)
+
+        return images, variance
+
+    def backproject(self, images: np.ndarray) -> np.ndarray:
+        """
+        Spread the images evenly over the voxels which could have contributed
+        to them, giving a scene for each channel.
+
+        The pixels which the instrument does not model are taken to hold
+        nothing, whatever they hold, not a number included.
+
+        Parameters
+        ----------
+        images
+            The images, in units of :attr:`unit_images`: an array of the
+            shape of :attr:`shape_images`, followed by any axes for their
+            frames, which are backprojected independently.
+
+        Returns
+        -------
+        :
+            The scene of each channel, in units of :attr:`unit_scene`, an
+            array of the shape of :attr:`shape_channel` followed by that of
+            :attr:`shape_scene` and by the axes of the frames.
+
+        Raises
+        ------
+        ValueError
+            If the matrix of the backprojection was left out.
+        """
+        if self.backward is None:
+            raise ValueError(
+                "These matrices have no backprojection, which was left out "
+                "when they were computed."
+            )
+
+        values, dims_frames = self._framed(images, self.shape_images, "images")
+
+        result = self.backward @ values
+
+        shape = self.shape_channel | self.shape_scene
+        return result.reshape(tuple(shape.values()) + dims_frames)
+
+    def save(self, path: str | os.PathLike) -> None:
+        """
+        Save these matrices to an HDF5 file, replacing any file at `path`.
+
+        :doc:`/formats/instrument-matrices` describes the file, which any
+        language with a library for HDF5 can read, and :meth:`load` reads
+        it back.
+
+        Parameters
+        ----------
+        path
+            Where to save the file.
+        """
+        shape_channel = self.shape_channel
+        shape_line = self.shape_line
+        shape_scene = self.shape_scene
+        shape_sensor = self.shape_sensor
+
+        axes_images = tuple(self.shape_images)
+        axes_voxels = tuple(shape_channel | shape_scene)
+
+        with h5py.File(path, "w") as file:
+            attrs = file.attrs
+            attrs["format"] = self.format
+            attrs["format_version"] = self.format_version
+            for name, shape in dict(
+                channel=shape_channel,
+                line=shape_line,
+                scene=shape_scene,
+                sensor=shape_sensor,
+            ).items():
+                attrs[f"axes_{name}"] = _strings(tuple(shape))
+                attrs[f"shape_{name}"] = np.array(
+                    tuple(shape.values()),
+                    dtype=np.int64,
+                )
+            attrs["unit_scene"] = self.unit_scene.to_string()
+            attrs["unit_images"] = self.unit_images.to_string()
+
+            _write_matrix(
+                group=file,
+                name="forward",
+                matrix=self.forward,
+                axes_rows=axes_images,
+                axes_columns=tuple(shape_scene),
+                unit=self.unit_images / self.unit_scene,
+            )
+            if self.backward is not None:
+                _write_matrix(
+                    group=file,
+                    name="backward",
+                    matrix=self.backward,
+                    axes_rows=axes_voxels,
+                    axes_columns=axes_images,
+                    unit=self.unit_scene / self.unit_images,
+                )
+
+            _write(
+                group=file,
+                name="vmr",
+                values=self.vmr,
+                axes=tuple(shape_channel | shape_line),
+                unit=self.unit_images,
+            )
+            _write(
+                group=file,
+                name="variance_read",
+                values=self.variance_read,
+                axes=axes_images,
+                unit=self.unit_images**2,
+            )
+            _write(
+                group=file,
+                name="where",
+                values=self.where.astype(np.uint8),
+                axes=axes_images,
+            )
+            if self.energy is not None:
+                _write(
+                    group=file,
+                    name="energy",
+                    values=self.energy,
+                    axes=tuple(shape_scene),
+                    unit=self.unit_energy,
+                )
+
+            coordinates = file.create_group("coordinates")
+            scene = coordinates.create_group("scene")
+            _write_named(scene, "wavelength", self.coordinates_scene.wavelength)
+            _write_named(scene, "x", self.coordinates_scene.position.x)
+            _write_named(scene, "y", self.coordinates_scene.position.y)
+            sensor = coordinates.create_group("sensor")
+            _write_named(sensor, "x", self.position_sensor.x)
+            _write_named(sensor, "y", self.position_sensor.y)
+            _write_named(coordinates, "channel", self.channel)
+
+            metadata = file.create_group("metadata")
+            for key, value in self.metadata.items():
+                metadata.attrs[key] = str(value)
+
+    @classmethod
+    def load(cls, path: str | os.PathLike) -> "InstrumentMatrices":
+        """
+        Load matrices which :meth:`save` saved to an HDF5 file.
+
+        Parameters
+        ----------
+        path
+            The file.
+
+        Raises
+        ------
+        ValueError
+            If the file is not one which :meth:`save` writes, or was written
+            in another version of its format.
+        """
+        with h5py.File(path, "r") as file:
+            attrs = file.attrs
+
+            name = attrs.get("format")
+            version = attrs.get("format_version")
+            if name != cls.format or version != cls.format_version:
+                raise ValueError(
+                    f"{os.fspath(path)!r} is not a file of the format "
+                    f"{cls.format!r}, version {cls.format_version}: its format "
+                    f"is {name!r}, version {version}."
+                )
+
+            backward = None
+            if "backward" in file:
+                backward = _read_matrix(file["backward"])
+
+            energy = None
+            if "energy" in file:
+                energy, _, _ = _read(file["energy"])
+
+            scene = file["coordinates/scene"]
+            sensor = file["coordinates/sensor"]
+
+            return cls(
+                forward=_read_matrix(file["forward"]),
+                backward=backward,
+                vmr=_read(file["vmr"])[0],
+                variance_read=_read(file["variance_read"])[0],
+                where=_read(file["where"])[0].astype(bool),
+                shape_channel=_shape(attrs, "channel"),
+                shape_scene=_shape(attrs, "scene"),
+                shape_sensor=_shape(attrs, "sensor"),
+                unit_scene=u.Unit(attrs["unit_scene"]),
+                unit_images=u.Unit(attrs["unit_images"]),
+                coordinates_scene=na.SpectralPositionalVectorArray(
+                    wavelength=_read_named(scene["wavelength"]),
+                    position=na.Cartesian2dVectorArray(
+                        x=_read_named(scene["x"]),
+                        y=_read_named(scene["y"]),
+                    ),
+                ),
+                position_sensor=na.Cartesian2dVectorArray(
+                    x=_read_named(sensor["x"]),
+                    y=_read_named(sensor["y"]),
+                ),
+                channel=_read_named(file["coordinates/channel"]),
+                shape_line=_shape(attrs, "line"),
+                energy=energy,
+                metadata={k: str(v) for k, v in file["metadata"].attrs.items()},
+            )

@@ -2,11 +2,15 @@ from typing import Any, ClassVar
 import pytest
 import abc
 import math
+import pathlib
 import weakref
 import warnings
 import dataclasses
+import importlib.metadata
 import numpy as np
 import scipy.ndimage
+import scipy.sparse
+import h5py
 import astropy.units as u
 import astropy.constants
 import named_arrays as na
@@ -1205,6 +1209,123 @@ def _assert_same_matrix(
     assert np.array_equal(result.data, expected.data)
 
 
+def _assert_allclose(result: np.ndarray, expected: np.ndarray, rtol: float) -> None:
+    """
+    Assert that two plain arrays have the same shape and the same values,
+    to within `rtol` of each value or of the largest of `expected`.
+    """
+    assert result.shape == expected.shape
+    assert np.allclose(
+        result,
+        expected,
+        rtol=rtol,
+        atol=rtol * np.abs(expected).max(),
+    )
+
+
+def _read_plain(path: pathlib.Path) -> dict[str, Any]:
+    """
+    The contents of a file which
+    :meth:`ctis.instruments.InstrumentMatrices.save` wrote, read with
+    :mod:`h5py` and :mod:`scipy` alone, as the documentation of its format
+    says that a code without :mod:`ctis` reads it.
+    """
+
+    def matrix(group: h5py.Group) -> scipy.sparse.csr_array:
+        """A matrix in compressed sparse row form, from its three arrays."""
+        return scipy.sparse.csr_array(
+            (group["data"][:], group["indices"][:], group["indptr"][:]),
+            shape=tuple(group.attrs["shape"]),
+        )
+
+    with h5py.File(path, "r") as file:
+        attrs = file.attrs
+        return dict(
+            forward=matrix(file["forward"]),
+            backward=matrix(file["backward"]) if "backward" in file else None,
+            vmr=file["vmr"][()],
+            variance_read=file["variance_read"][()],
+            where=file["where"][()].astype(bool),
+            shape_channel=tuple(attrs["shape_channel"]),
+            shape_line=tuple(attrs["shape_line"]),
+            shape_scene=tuple(attrs["shape_scene"]),
+            shape_sensor=tuple(attrs["shape_sensor"]),
+            unit_scene=attrs["unit_scene"],
+            unit_images=attrs["unit_images"],
+        )
+
+
+def _image_plain(
+    contents: dict[str, Any],
+    scene: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The images of a scene which is nowhere negative, and the variance of
+    their noise, computed from the contents of a file which
+    :meth:`ctis.instruments.InstrumentMatrices.save` wrote, as the
+    documentation of its format says, with :mod:`numpy` and :mod:`scipy`
+    alone.
+
+    Parameters
+    ----------
+    contents
+        The contents of the file, as :func:`_read_plain` reads them.
+    scene
+        The scene, an array of the shape of the scene.
+    """
+    forward = contents["forward"]
+    shape_channel = contents["shape_channel"]
+    shape_line = contents["shape_line"]
+    shape_images = shape_channel + contents["shape_sensor"]
+    num_channel = math.prod(shape_channel)
+    num_line = math.prod(shape_line)
+
+    x = scene.reshape(-1)
+    images = forward @ x
+
+    # the shot noise of each line, from the columns of its voxels
+    vmr = np.broadcast_to(contents["vmr"], shape_channel + shape_line)
+    vmr = vmr.reshape(num_channel, num_line)
+    num_voxel = x.size // num_line
+    shot = 0
+    for line in range(num_line):
+        voxels = slice(line * num_voxel, (line + 1) * num_voxel)
+        brought = forward[:, voxels] @ x[voxels]
+        shot = shot + vmr[:, line, np.newaxis] * brought.reshape(num_channel, -1)
+
+    variance = shot.reshape(shape_images) + contents["variance_read"]
+    where = np.broadcast_to(contents["where"], shape_images)
+
+    return images.reshape(shape_images), np.where(where, variance, 0)
+
+
+def _assert_same_matrices(
+    result: ctis.instruments.InstrumentMatrices,
+    expected: ctis.instruments.InstrumentMatrices,
+) -> None:
+    """
+    Assert that two sets of matrices hold the same values in every field, in
+    the same precision.
+    """
+    for field in dataclasses.fields(expected):
+        value = getattr(result, field.name)
+        value_expected = getattr(expected, field.name)
+
+        if isinstance(value_expected, scipy.sparse.csr_array):
+            assert isinstance(value, scipy.sparse.csr_array), field.name
+            assert value.shape == value_expected.shape, field.name
+            assert value.dtype == value_expected.dtype, field.name
+            assert (value != value_expected).nnz == 0, field.name
+        elif isinstance(value_expected, np.ndarray):
+            assert value.dtype == value_expected.dtype, field.name
+            assert np.array_equal(value, value_expected), field.name
+        elif isinstance(value_expected, (na.AbstractArray, str)):
+            value_expected = na.as_named_array(value_expected)
+            assert np.all(value == value_expected), field.name
+        else:
+            assert value == value_expected, field.name
+
+
 class AbstractTestAbstractLinearInstrument(
     AbstractTestAbstractInstrument,
 ):
@@ -1315,6 +1436,292 @@ class AbstractTestAbstractLinearInstrument(
         assert result.where is None
         assert result.forward is operators.forward
         assert np.array_equal(result.image(scene)[0], images_every)
+
+    @pytest.mark.parametrize("dtype", [np.float64, np.float32])
+    def test_matrices(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+        dtype: type,
+    ) -> None:
+        """
+        The matrices of an instrument give the images of :meth:`image`, with
+        the variance of their noise, and the backprojection of
+        :meth:`backproject`, for the scene of each of several frames, and
+        hold the grids of the instrument and what they were computed from.
+        """
+        # matrices in another precision replace those kept by the instrument
+        # which the other tests share
+        if dtype != np.float64:
+            a = dataclasses.replace(a)
+
+        result = a.matrices(dtype)
+        operators = a._operators(dtype)
+
+        shape_scene = operators.shape_scene
+        shape_images = operators.shape_images
+        shape_voxels = operators.shape_channel | shape_scene
+        num_scene = math.prod(shape_scene.values())
+        num_images = math.prod(shape_images.values())
+        num_voxels = math.prod(shape_voxels.values())
+
+        assert isinstance(result, ctis.instruments.InstrumentMatrices)
+        for matrix, shape in (
+            (result.forward, (num_images, num_scene)),
+            (result.backward, (num_voxels, num_images)),
+        ):
+            assert isinstance(matrix, scipy.sparse.csr_array)
+            assert matrix.shape == shape
+            assert matrix.dtype == dtype
+            assert matrix.has_canonical_format
+            assert matrix.nnz > 0
+            assert np.all(matrix.data != 0)
+
+        assert result.shape_channel == operators.shape_channel
+        assert result.shape_line == operators.shape_line
+        assert result.shape_scene == shape_scene
+        assert result.shape_sensor == operators.shape_sensor
+        assert result.shape_images == shape_images
+        assert result.num_channel == a.num_channel
+        assert result.num_line == operators.num_line
+        assert result.unit_scene == operators.unit_scene
+        assert result.unit_images == operators.unit_images
+        assert np.all(
+            result.coordinates_scene == a.coordinates_scene.spectral_positional
+        )
+        assert np.all(result.position_sensor == a.coordinates_sensor.position)
+        assert result.channel is a.channel
+
+        metadata = result.metadata
+        assert metadata["instrument"].endswith(f".{type(a).__qualname__}")
+        assert metadata["created"]
+        for package in ("ctis", "named-arrays", "optika", "regridding"):
+            assert metadata[package] == importlib.metadata.version(package)
+
+        # copies of their own, which leave the operators that the inverters
+        # iterate on be if they are changed in place
+        assert np.array_equal(result.vmr, operators.vmr)
+        assert np.array_equal(result.variance_read, operators.variance_read)
+        assert not np.shares_memory(result.vmr, operators.vmr)
+        assert not np.shares_memory(result.variance_read, operators.variance_read)
+
+        rtol = 1e-10 if dtype == np.float64 else 1e-5
+
+        num_frame = 2
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=tuple(shape_scene.values()) + (num_frame,))
+
+        expected = a.image(
+            scene=na.ScalarArray(
+                ndarray=scene << result.unit_scene,
+                axes=(*shape_scene, "frame"),
+            ),
+            noise=False,
+            uncertainty=True,
+        ).outputs
+        axes_images = (*shape_images, "frame")
+        nominal = expected.nominal.ndarray_aligned(axes_images)
+        nominal = nominal.to_value(result.unit_images)
+        variance_expected = np.square(expected.width).ndarray_aligned(axes_images)
+        variance_expected = variance_expected.to_value(result.unit_images**2)
+
+        images, variance = result.image(scene)
+
+        assert images.sum() > 0
+        _assert_allclose(images, nominal, rtol=rtol)
+        _assert_allclose(variance, variance_expected, rtol=rtol)
+
+        expected = a.backproject(
+            image=na.ScalarArray(
+                ndarray=images << result.unit_images,
+                axes=axes_images,
+            ),
+        ).outputs
+        expected = expected.ndarray_aligned((*shape_voxels, "frame"))
+        expected = expected.to_value(result.unit_scene)
+
+        backprojected = result.backproject(images)
+
+        assert backprojected.sum() > 0
+        _assert_allclose(backprojected, expected, rtol=rtol)
+
+        # a single frame needs no axis of its own
+        images_single, variance_single = result.image(scene[..., 0])
+        backprojected_single = result.backproject(images[..., 0])
+
+        assert np.array_equal(images_single, images[..., 0])
+        assert np.array_equal(variance_single, variance[..., 0])
+        assert np.array_equal(backprojected_single, backprojected[..., 0])
+
+    def test_matrices_negative(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+    ) -> None:
+        """
+        The images of a scene which is negative somewhere are those of the
+        operators which the inverters iterate on: the signal of a pixel, and
+        the variance of its shot noise, are kept from being negative once
+        they are summed over the spectral lines.
+        """
+        result = a.matrices()
+        operators = a._operators()
+
+        rng = np.random.default_rng(0)
+        size = tuple(operators.shape_scene.values()) + (2,)
+        scene = rng.uniform(-2, 1, size=size)
+
+        images, variance = result.image(scene)
+        expected, variance_expected = operators.image(scene)
+
+        products = result.forward @ scene.reshape(-1, 2)
+
+        assert products.min() < 0
+        assert images.min() == 0
+        assert images.max() > 0
+        _assert_allclose(images, expected, rtol=1e-10)
+        _assert_allclose(variance, variance_expected, rtol=1e-10)
+
+    def test_matrices_where_sensor(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+    ) -> None:
+        """
+        The matrices of an instrument which does not model some pixels of its
+        sensor have no entries for them, so the images there are zero, with
+        no noise, and the backprojection takes nothing from them, not a
+        number included.
+        """
+        a = self._with_read_noise(a, 5 * u.electron)
+        a.where_sensor = _where_sensor(a)
+
+        result = a.matrices()
+
+        shape_scene = result.shape_scene
+        shape_images = result.shape_images
+        dims_images = tuple(shape_images.values())
+
+        where = np.broadcast_to(result.where, dims_images)
+        where_expected = na.broadcast_to(a.where_sensor, shape_images)
+        where_expected = where_expected.ndarray_aligned(tuple(shape_images))
+
+        assert result.where.dtype == bool
+        assert np.array_equal(where, where_expected)
+        assert np.any(where)
+        assert not np.all(where)
+        assert not np.shares_memory(result.where, a._operators().where)
+
+        entries = np.diff(result.forward.indptr).reshape(dims_images)
+        columns = np.unique(result.backward.indices)
+
+        assert np.all(entries[~where] == 0)
+        assert np.any(entries[where] > 0)
+        assert not np.any(np.isin(np.flatnonzero(~where), columns))
+
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=tuple(shape_scene.values()))
+
+        expected = a.image(
+            scene=na.ScalarArray(scene << result.unit_scene, axes=tuple(shape_scene)),
+            noise=False,
+            uncertainty=True,
+        ).outputs
+        nominal = expected.nominal.ndarray_aligned(tuple(shape_images))
+        nominal = nominal.to_value(result.unit_images)
+        variance_expected = np.square(expected.width)
+        variance_expected = variance_expected.ndarray_aligned(tuple(shape_images))
+        variance_expected = variance_expected.to_value(result.unit_images**2)
+
+        images, variance = result.image(scene)
+
+        assert np.all(images[~where] == 0)
+        assert np.all(variance[~where] == 0)
+        assert np.all(variance[where] > 0)
+        _assert_allclose(images, nominal, rtol=1e-10)
+        _assert_allclose(variance, variance_expected, rtol=1e-10)
+
+        backprojected = result.backproject(np.where(where, images, np.nan))
+
+        assert np.all(np.isfinite(backprojected))
+        assert np.array_equal(backprojected, result.backproject(images))
+
+    def test_matrices_save(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        """
+        Matrices saved to a file are read back as they were saved, and a code
+        without :mod:`ctis` reads from the file, with :mod:`h5py` and
+        :mod:`scipy` alone, the images and the backprojection which the
+        matrices give.
+        """
+        a = self._with_read_noise(a, 5 * u.electron)
+        a.where_sensor = _where_sensor(a)
+
+        result = a.matrices()
+        result.metadata["model"] = "a model of the instrument"
+
+        path = tmp_path / "instrument.h5"
+        result.save(path)
+
+        loaded = ctis.instruments.InstrumentMatrices.load(path)
+
+        _assert_same_matrices(loaded, result)
+
+        contents = _read_plain(path)
+
+        assert contents["unit_scene"] == result.unit_scene.to_string()
+        assert contents["unit_images"] == result.unit_images.to_string()
+
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=contents["shape_scene"])
+
+        images, variance = _image_plain(contents, scene)
+        images_expected, variance_expected = result.image(scene)
+
+        assert images.sum() > 0
+        _assert_allclose(images, images_expected, rtol=1e-12)
+        _assert_allclose(variance, variance_expected, rtol=1e-12)
+
+        backprojected = contents["backward"] @ images.reshape(-1)
+        backprojected_expected = result.backproject(images).reshape(-1)
+
+        assert backprojected.sum() > 0
+        _assert_allclose(backprojected, backprojected_expected, rtol=1e-12)
+
+        # saving again replaces the file
+        result.metadata["model"] = "another model of the instrument"
+        result.save(path)
+        loaded = ctis.instruments.InstrumentMatrices.load(path)
+
+        assert loaded.metadata["model"] == "another model of the instrument"
+
+    def test_matrices_backward(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        """
+        Matrices without the backprojection have no matrix for it, in memory
+        or in a file, and cannot backproject.
+        """
+        result = a.matrices(backward=False)
+
+        assert result.backward is None
+        assert result.forward.nnz == a.matrices().forward.nnz
+
+        images, _ = result.image(np.ones(tuple(result.shape_scene.values())))
+
+        with pytest.raises(ValueError, match="no backprojection"):
+            result.backproject(images)
+
+        path = tmp_path / "instrument.h5"
+        result.save(path)
+
+        with h5py.File(path, "r") as file:
+            assert "forward" in file
+            assert "backward" not in file
+
+        assert ctis.instruments.InstrumentMatrices.load(path).backward is None
 
 
 velocity = na.linspace(-500, 500, axis="wavelength", num=21) * u.km / u.s
@@ -2719,6 +3126,27 @@ def test_operators_hooks(name: str, reason: str) -> None:
     assert reason in b._operators_reason()
 
 
+def test_matrices_unsupported() -> None:
+    """
+    An instrument which cannot be expressed as a pair of sparse matrices,
+    here one whose quantum yield varies with wavelength, has no matrices to
+    give, and says why.
+    """
+    quantum_yield = na.ScalarArray(np.ones(20), axes="wavelength")
+    a = dataclasses.replace(
+        instrument_ideal,
+        quantum_yield=quantum_yield * u.electron / u.photon,
+    )
+
+    message = (
+        "cannot be expressed as a pair of sparse matrices: its quantum yield "
+        "has the axis 'wavelength'"
+    )
+
+    with pytest.raises(ValueError, match=message):
+        a.matrices()
+
+
 def _instrument_optika(
     wavelength: u.Quantity = [530, 570] * u.nm,
     material: None | optika.sensors.materials.AbstractSensorMaterial = None,
@@ -2923,6 +3351,48 @@ class TestOptikaInstrument(
 
         assert images.sum() > 0
         assert np.allclose(images, expected, rtol=1e-10, atol=1e-10 * expected.max())
+
+    def test_matrices_energy(
+        self,
+        a: ctis.instruments.OptikaInstrument,
+    ) -> None:
+        """
+        The matrices take a scene in photons, and hold the energy of a photon
+        of each voxel, which a scene in units of energy is divided by: the
+        images of the quotient are those which the instrument itself gives
+        of the scene in units of energy.
+        """
+        result = a.matrices()
+        energy = result.energy
+
+        shape_scene = result.shape_scene
+        shape_images = result.shape_images
+
+        dims_energy = tuple(
+            num if ax in a._axis_spectral else 1 for ax, num in shape_scene.items()
+        )
+
+        assert energy.shape == dims_energy
+        assert np.array_equal(energy, a._operators().energy[..., 0])
+        assert not np.shares_memory(energy, a._operators().energy)
+
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=tuple(shape_scene.values()))
+
+        expected = a.image(
+            scene=na.ScalarArray(
+                ndarray=scene << result.unit_scene * result.unit_energy,
+                axes=tuple(shape_scene),
+            ),
+            noise=False,
+        ).outputs
+        expected = expected.ndarray_aligned(tuple(shape_images))
+        expected = expected.to_value(result.unit_images)
+
+        images, _ = result.image(scene / energy)
+
+        assert images.sum() > 0
+        _assert_allclose(images, expected, rtol=1e-10)
 
     def _with_read_noise(self, a, read_noise):
         sensor = dataclasses.replace(a.system.sensor, read_noise=read_noise)
