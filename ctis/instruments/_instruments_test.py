@@ -3580,6 +3580,104 @@ def test_axis_line_unknown(
         a._operators()
 
 
+@pytest.mark.parametrize(
+    argnames="a,kwargs,messages",
+    argvalues=[
+        (
+            instrument_ideal,
+            dict(axis_wavelength="velocity"),
+            [
+                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
+                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
+            ],
+        ),
+        (
+            instrument_ideal,
+            dict(
+                coordinates_sensor=na.DopplerPositionalVectorArray.from_velocity(
+                    velocity=na.linspace(-500, 500, axis="velocity", num=21)
+                    * u.km
+                    / u.s,
+                    wavelength_rest=wavelength_rest,
+                    position=position_sensor,
+                ),
+            ),
+            ["the wavelengths of `coordinates_sensor` have no axis 'wavelength'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_scene_xy=("scene_x", "y")),
+            ["the positions of `coordinates_scene` have no axis 'y'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_sensor_xy=("x", "y")),
+            ["the positions of `coordinates_sensor` have no axis 'x' or 'y'"],
+        ),
+        (
+            instrument_ideal,
+            dict(axis_wavelength="velocity", axis_scene_xy=("x", "y")),
+            [
+                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
+                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
+                "the positions of `coordinates_scene` have no axis 'x' or 'y'",
+            ],
+        ),
+        (
+            _instrument_optika(),
+            dict(axis_wavelength="velocity"),
+            [
+                "the wavelengths of `coordinates_scene` have no axis 'velocity'",
+                "the wavelengths of `coordinates_sensor` have no axis 'velocity'",
+            ],
+        ),
+        (
+            _instrument_optika(),
+            dict(axis_scene_xy=("x", "y")),
+            ["the positions of `coordinates_scene` have no axis 'x' or 'y'"],
+        ),
+    ],
+    ids=[
+        "ideal, wavelength",
+        "ideal, wavelength of the sensor",
+        "ideal, scene",
+        "ideal, sensor",
+        "ideal, several",
+        "optika, wavelength",
+        "optika, scene",
+    ],
+)
+@pytest.mark.parametrize("integrate", [True, False])
+def test_axes_unknown(
+    a: ctis.instruments.AbstractLinearInstrument,
+    kwargs: dict,
+    messages: list[str],
+    integrate: bool,
+) -> None:
+    """
+    An instrument which names an axis that its grids do not have says which
+    axis, and which grid, whichever of its methods is called, and says so of
+    every such axis at once.
+    """
+    scene = _scene(a)
+    image = a.image(scene, integrate=integrate, noise=False)
+
+    a = dataclasses.replace(a, **kwargs)
+
+    with pytest.raises(ValueError) as error_image:
+        a.image(scene.outputs, integrate=integrate, noise=False)
+
+    with pytest.raises(ValueError) as error_backproject:
+        a.backproject(image.outputs, integrate=integrate)
+
+    with pytest.raises(ValueError) as error_operators:
+        a._operators()
+
+    for error in (error_image, error_backproject, error_operators):
+        for message in messages:
+            assert message in str(error.value)
+
+
 def test_image_lines() -> None:
     """
     The image of a scene of several spectral lines is the sum of the images
