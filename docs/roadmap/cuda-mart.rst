@@ -1442,6 +1442,8 @@ The rest are questions to settle before the milestone that needs them.
   ctis allows only optika below 4, so nothing changes until ctis raises that cap.
   M8 therefore reproduces tempest on optika 3, without diffusion,
   and M9 adds it and checks the science.
+  optika 4.0 waits on a stack of four open pull requests, #244, #251, #255 and #256,
+  the last three drafts, and none has changed since 2026-10-22.
 - **Blurs beside the matrix are not in the export (M9).**
   From M9 the forward model is the matrix followed by the blur of the sensor,
   which the matrix does not hold.
@@ -1464,8 +1466,6 @@ The rest are questions to settle before the milestone that needs them.
   Folding and writing one channel at a time, each into a group of its own,
   would bound the memory and let a collaborator read one channel.
   It waits until a collaborator needs ESIS at production.
-  optika 4.0 waits on a stack of four open pull requests, #244, #251, #255 and #256,
-  the last three drafts, and none has changed since 2026-10-22.
 - **Host time per GPU call (M5).**
   Each ``Regridder`` call spends about 0.2 ms on the host,
   in the launch of ``numba``, its array wrappers and the layout in ``torch``.

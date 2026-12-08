@@ -5,7 +5,6 @@ import math
 import datetime
 import functools
 import dataclasses
-import importlib.metadata
 import astropy.units as u
 import astropy.constants
 import named_arrays as na
@@ -22,7 +21,12 @@ from ._operators import (
     unit_weights,
     vertices,
 )
-from ._matrices import InstrumentMatrices, fold_backward, fold_forward
+from ._matrices import (
+    InstrumentMatrices,
+    fold_backward,
+    fold_forward,
+    package_version,
+)
 
 __all__ = [
     "AbstractInstrument",
@@ -1730,10 +1734,10 @@ class AbstractLinearInstrument(
                 f"matrices: {reason}."
             )
 
-        # copies of the factors of the operators, which are kept for the
-        # inverters, so that changing the matrices in place leaves them be,
-        # and the pixels which the instrument models, for every pixel if it
-        # models them all
+        # copies of the factors and the shapes of the operators, which are
+        # kept for the inverters, so that changing the matrices in place
+        # leaves them be, and the pixels which the instrument models, for
+        # every pixel if it models them all
         where = operators.where
         if where is None:
             where = np.ones((1,) * len(operators.shape_images), dtype=bool)
@@ -1749,7 +1753,7 @@ class AbstractLinearInstrument(
             created=created.isoformat(timespec="seconds"),
         )
         for package in ("ctis", "named-arrays", "optika", "regridding"):
-            metadata[package] = importlib.metadata.version(package)
+            metadata[package] = package_version(package)
 
         return InstrumentMatrices(
             forward=fold_forward(operators),
@@ -1757,15 +1761,15 @@ class AbstractLinearInstrument(
             vmr=operators.vmr.copy(),
             variance_read=operators.variance_read.copy(),
             where=where.copy(),
-            shape_channel=operators.shape_channel,
-            shape_scene=operators.shape_scene,
-            shape_sensor=operators.shape_sensor,
+            shape_channel=dict(operators.shape_channel),
+            shape_scene=dict(operators.shape_scene),
+            shape_sensor=dict(operators.shape_sensor),
             unit_scene=operators.unit_scene,
             unit_images=operators.unit_images,
             coordinates_scene=self.coordinates_scene.spectral_positional,
             position_sensor=self.coordinates_sensor.position,
             channel=self.channel,
-            shape_line=operators.shape_line,
+            shape_line=dict(operators.shape_line),
             energy=energy,
             metadata=metadata,
         )

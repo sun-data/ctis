@@ -18,6 +18,7 @@ import optika
 import regridding
 import ctis
 from ctis.instruments import _operators
+from ctis.instruments import _matrices
 from ctis.instruments._operators import Operators
 
 
@@ -1495,7 +1496,8 @@ class AbstractTestAbstractLinearInstrument(
         assert metadata["instrument"].endswith(f".{type(a).__qualname__}")
         assert metadata["created"]
         for package in ("ctis", "named-arrays", "optika", "regridding"):
-            assert metadata[package] == importlib.metadata.version(package)
+            assert metadata[package] == _matrices.package_version(package)
+            assert metadata[package].startswith(importlib.metadata.version(package))
 
         # copies of their own, which leave the operators that the inverters
         # iterate on be if they are changed in place
@@ -1503,6 +1505,8 @@ class AbstractTestAbstractLinearInstrument(
         assert np.array_equal(result.variance_read, operators.variance_read)
         assert not np.shares_memory(result.vmr, operators.vmr)
         assert not np.shares_memory(result.variance_read, operators.variance_read)
+        for name in ("shape_channel", "shape_line", "shape_scene", "shape_sensor"):
+            assert getattr(result, name) is not getattr(operators, name)
 
         rtol = 1e-10 if dtype == np.float64 else 1e-5
 

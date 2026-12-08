@@ -5,8 +5,11 @@ file that codes other than :mod:`ctis` can read.
 
 from typing import Any, ClassVar
 import os
+import json
 import math
+import tempfile
 import dataclasses
+import importlib.metadata
 import numpy as np
 import scipy.sparse
 import h5py
@@ -18,7 +21,42 @@ __all__ = [
     "InstrumentMatrices",
     "fold_backward",
     "fold_forward",
+    "package_version",
 ]
+
+
+def package_version(package: str) -> str:
+    """
+    The version of an installed package, as its metadata gives it, for the
+    record of what computed a set of matrices.
+
+    The version of a package installed in editable mode is that of the code
+    when it was installed, which can have changed since, so it is followed
+    by ``", editable"``.
+    A package which is not installed, such as one imported from a directory
+    on the path, has the version ``"not installed"``.
+
+    Parameters
+    ----------
+    package
+        The name of the package, as it is installed, such as
+        ``"named-arrays"``.
+    """
+    try:
+        distribution = importlib.metadata.distribution(package)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+    result = distribution.version
+
+    # an editable install says so in the record of where it came from
+    direct_url = distribution.read_text("direct_url.json")
+    if direct_url is not None:
+        dir_info = json.loads(direct_url).get("dir_info", dict())
+        if dir_info.get("editable", False):
+            result = f"{result}, editable"
+
+    return result
 
 
 def _gather(
@@ -252,20 +290,33 @@ def _read(dataset: h5py.Dataset) -> tuple[np.ndarray, tuple[str, ...], u.UnitBas
     return values, axes, unit
 
 
-def _write_named(group: h5py.Group, name: str, a: Any) -> None:
+def _aligned_named(
+    a: Any,
+    axes: tuple[str, ...],
+    name: str,
+) -> tuple[np.ndarray, None | u.UnitBase]:
     """
-    Write a named array of scalars to a dataset of an HDF5 file, see
-    :func:`_write`.
+    The values of a named array of scalars, with every one of a given set of
+    axes, in order, each of length one if the array does not vary along it,
+    as the arrays of a file which :meth:`InstrumentMatrices.save` writes
+    have them, and the unit of the array.
 
     Parameters
     ----------
-    group
-        The group to write the dataset to.
-    name
-        The name of the dataset.
     a
         The array, or anything which can be converted to one, such as a
         string.
+    axes
+        The axes of the result.
+    name
+        What the errors call the array.
+
+    Raises
+    ------
+    TypeError
+        If the array is not an array of scalars or of strings.
+    ValueError
+        If the array has an axis which is not one of `axes`.
     """
     a = na.as_named_array(a)
     if not isinstance(a, na.AbstractScalarArray):
@@ -275,19 +326,28 @@ def _write_named(group: h5py.Group, name: str, a: Any) -> None:
         )
 
     a = a.explicit
-    values = a.ndarray
+
+    others = tuple(ax for ax in a.axes if ax not in axes)
+    if others:
+        raise ValueError(
+            f"`{name}` has the axes {others}, which are not among the axes "
+            f"it can be saved with, {axes}."
+        )
+
+    values = a.ndarray_aligned(axes)
 
     unit = None
     if isinstance(values, u.Quantity):
         unit = values.unit
         values = values.value
 
-    _write(group, name, values, axes=a.axes, unit=unit)
+    return np.asarray(values), unit
 
 
 def _read_named(dataset: h5py.Dataset) -> na.ScalarArray:
     """
-    A named array of scalars written by :func:`_write_named`.
+    A named array of scalars which :func:`_write` wrote, with the values,
+    the axes and the unit which :func:`_aligned_named` gave.
 
     Parameters
     ----------
@@ -556,7 +616,7 @@ class InstrumentMatrices:
     """
     What the matrices were computed from: the class of the instrument, when
     they were computed, and the version of :mod:`ctis` and of each package
-    it computed them with.
+    it computed them with, see :func:`package_version`.
 
     Anything added here, such as the version of a model of the instrument,
     is saved with the matrices.
@@ -585,8 +645,9 @@ class InstrumentMatrices:
 
     def _framed(
         self,
-        values: np.ndarray,
+        values: np.ndarray | u.Quantity,
         shape: dict[str, int],
+        unit: u.UnitBase,
         name: str,
     ) -> tuple[np.ndarray, tuple[int, ...]]:
         """
@@ -597,12 +658,36 @@ class InstrumentMatrices:
         Parameters
         ----------
         values
-            The values, with the axes of `shape` first, and the frames after.
+            The values, with the axes of `shape` first, and the frames after,
+            as a plain array in `unit`, or as a quantity in any unit which
+            can be converted to it.
         shape
             The axes of one frame and their lengths.
+        unit
+            The unit of the result.
         name
-            What the error calls the values.
+            What the errors call the values.
+
+        Raises
+        ------
+        TypeError
+            If the values are a named array, whose axes may be in any order.
+        astropy.units.UnitConversionError
+            If the values are a quantity in a unit which cannot be converted
+            to `unit`.
+        ValueError
+            If the values have another shape.
         """
+        if isinstance(values, na.AbstractArray):
+            raise TypeError(
+                f"the {name} should be a plain array, with its axes in the order "
+                f"of {tuple(shape)}, but it is a `{type(values).__name__}`, "
+                f"which `ndarray_aligned` gives in that order."
+            )
+
+        if isinstance(values, u.Quantity):
+            values = values.to_value(unit)
+
         values = np.asarray(values)
         dims = tuple(shape.values())
         dims_frames = values.shape[len(dims) :]
@@ -629,10 +714,11 @@ class InstrumentMatrices:
         Parameters
         ----------
         scene
-            The spectral radiance of the scene, in units of
-            :attr:`unit_scene`: an array of the shape of :attr:`shape_scene`,
-            followed by any axes for its frames, which are imaged
-            independently.
+            The spectral radiance of the scene: an array of the shape of
+            :attr:`shape_scene`, followed by any axes for its frames, which
+            are imaged independently.
+            A plain array is taken to be in units of :attr:`unit_scene`, and
+            a quantity is converted to them.
 
         Returns
         -------
@@ -644,7 +730,12 @@ class InstrumentMatrices:
             The variance of the noise of every pixel, in units of
             :attr:`unit_images` squared, an array like `images`.
         """
-        values, dims_frames = self._framed(scene, self.shape_scene, "scene")
+        values, dims_frames = self._framed(
+            values=scene,
+            shape=self.shape_scene,
+            unit=self.unit_scene,
+            name="scene",
+        )
         num_channel = self.num_channel
         num_line = self.num_line
 
@@ -655,15 +746,17 @@ class InstrumentMatrices:
         vmr = np.broadcast_to(self.vmr, dims_channel + dims_line)
         vmr = vmr.reshape(num_channel, num_line, 1, 1)
 
-        # what each line brings to every pixel, from its own voxels
+        # what each line brings to every pixel, from its own voxels, which
+        # are a block of the columns of the matrix, all of them for a scene
+        # of one line, which is not copied
         num_frame = values.shape[~0]
-        values_line = values.reshape(num_line, -1, num_frame)
+        num_voxel = values.shape[0] // num_line
         signal = 0
         shot = 0
         for line in range(num_line):
-            values_alone = np.zeros_like(values_line)
-            values_alone[line] = values_line[line]
-            brought = self.forward @ values_alone.reshape(values.shape)
+            voxels = slice(line * num_voxel, (line + 1) * num_voxel)
+            forward = self.forward if num_line == 1 else self.forward[:, voxels]
+            brought = forward @ values[voxels]
             signal = signal + brought
             brought = brought.reshape(num_channel, -1, num_frame)
             shot = shot + vmr[:, line] * brought
@@ -692,9 +785,11 @@ class InstrumentMatrices:
         Parameters
         ----------
         images
-            The images, in units of :attr:`unit_images`: an array of the
-            shape of :attr:`shape_images`, followed by any axes for their
-            frames, which are backprojected independently.
+            The images: an array of the shape of :attr:`shape_images`,
+            followed by any axes for their frames, which are backprojected
+            independently.
+            A plain array is taken to be in units of :attr:`unit_images`,
+            and a quantity is converted to them.
 
         Returns
         -------
@@ -714,7 +809,12 @@ class InstrumentMatrices:
                 "when they were computed."
             )
 
-        values, dims_frames = self._framed(images, self.shape_images, "images")
+        values, dims_frames = self._framed(
+            values=images,
+            shape=self.shape_images,
+            unit=self.unit_images,
+            name="images",
+        )
 
         result = self.backward @ values
 
@@ -729,18 +829,96 @@ class InstrumentMatrices:
         language with a library for HDF5 can read, and :meth:`load` reads
         it back.
 
+        The file is written beside `path` under another name, and moved to
+        `path` once it is whole, so a save which fails leaves any file
+        which was at `path` as it was.
+
         Parameters
         ----------
         path
             Where to save the file.
+
+        Raises
+        ------
+        TypeError
+            If the coordinates or the names of the channels are not arrays of
+            scalars or of strings.
+        ValueError
+            If they have an axis which is not one of those of the channels
+            and of the scene, for the coordinates of the scene, of those of
+            the images, for those of the sensor, or of those of the
+            channels, for their names.
+        """
+        shape_channel = self.shape_channel
+        shape_scene = self.shape_scene
+
+        axes_channel = tuple(shape_channel)
+        axes_images = tuple(self.shape_images)
+        axes_voxels = tuple(shape_channel | shape_scene)
+
+        # the coordinates and the names of the channels are converted, and
+        # checked, before anything is written
+        coordinates = self.coordinates_scene
+        sensor = self.position_sensor
+        named = {
+            "scene/wavelength": (coordinates.wavelength, axes_voxels),
+            "scene/x": (coordinates.position.x, axes_voxels),
+            "scene/y": (coordinates.position.y, axes_voxels),
+            "sensor/x": (sensor.x, axes_images),
+            "sensor/y": (sensor.y, axes_images),
+            "channel": (self.channel, axes_channel),
+        }
+        named = {
+            key: (*_aligned_named(a, axes=axes, name=key), axes)
+            for key, (a, axes) in named.items()
+        }
+
+        path = os.fspath(path)
+        handle, temporary = tempfile.mkstemp(
+            suffix=".tmp",
+            prefix=f"{os.path.basename(path)}.",
+            dir=os.path.dirname(os.path.abspath(path)),
+        )
+        os.close(handle)
+        try:
+            self._write_file(
+                path=temporary,
+                named=named,
+                axes_images=axes_images,
+                axes_voxels=axes_voxels,
+            )
+            os.replace(temporary, path)
+        except BaseException:
+            os.remove(temporary)
+            raise
+
+    def _write_file(
+        self,
+        path: str,
+        named: dict[str, tuple[np.ndarray, None | u.UnitBase, tuple[str, ...]]],
+        axes_images: tuple[str, ...],
+        axes_voxels: tuple[str, ...],
+    ) -> None:
+        """
+        Write these matrices to a new HDF5 file, see :meth:`save`.
+
+        Parameters
+        ----------
+        path
+            The file, which is replaced.
+        named
+            The values, the unit and the axes of each of the coordinates and
+            of the names of the channels, by their path in the group
+            ``coordinates``.
+        axes_images
+            The axes of the images.
+        axes_voxels
+            The axes of the scene of every channel.
         """
         shape_channel = self.shape_channel
         shape_line = self.shape_line
         shape_scene = self.shape_scene
         shape_sensor = self.shape_sensor
-
-        axes_images = tuple(self.shape_images)
-        axes_voxels = tuple(shape_channel | shape_scene)
 
         with h5py.File(path, "w") as file:
             attrs = file.attrs
@@ -808,14 +986,8 @@ class InstrumentMatrices:
                 )
 
             coordinates = file.create_group("coordinates")
-            scene = coordinates.create_group("scene")
-            _write_named(scene, "wavelength", self.coordinates_scene.wavelength)
-            _write_named(scene, "x", self.coordinates_scene.position.x)
-            _write_named(scene, "y", self.coordinates_scene.position.y)
-            sensor = coordinates.create_group("sensor")
-            _write_named(sensor, "x", self.position_sensor.x)
-            _write_named(sensor, "y", self.position_sensor.y)
-            _write_named(coordinates, "channel", self.channel)
+            for key, (values, unit, axes) in named.items():
+                _write(coordinates, key, values=values, axes=axes, unit=unit)
 
             metadata = file.create_group("metadata")
             for key, value in self.metadata.items():

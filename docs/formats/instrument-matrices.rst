@@ -71,7 +71,7 @@ Flattening
 Every array is flattened in row-major order, in which the last axis varies
 fastest:
 
-- a scene, the columns of :math:`A` and the rows of :math:`B`, from the axes
+- a scene and the columns of :math:`A`, from the axes
   ``axes_scene``: the axis of the spectral lines, if the scene has several,
   the wavelength axis, and the two spatial axes;
 - the images, the rows of :math:`A` and the columns of :math:`B`, from the
@@ -157,12 +157,16 @@ The other arrays are datasets, with two attributes:
         A file can leave it out.
     * - ``/coordinates/scene``
       - The vertices of the voxels of the scene, ``wavelength``, ``x`` and
-        ``y``, with one more vertex than there are voxels along each axis.
+        ``y``, with the axes of the channels followed by those of the scene,
+        and one more vertex than there are voxels along the wavelength axis
+        and the two spatial axes.
     * - ``/coordinates/sensor``
-      - The vertices of the pixels of the sensor, ``x`` and ``y``, with one
-        more vertex than there are pixels along each spatial axis.
+      - The vertices of the pixels of the sensor, ``x`` and ``y``, with the
+        axes of the images, and one more vertex than there are pixels along
+        the two spatial axes.
     * - ``/coordinates/channel``
-      - The name of each channel, as strings or numbers.
+      - The name of each channel, as strings or numbers, with the axes of
+        the channels.
     * - ``/metadata``
       - Attributes which say what the matrices were computed from: the class
         of the instrument, when they were computed, the version of
@@ -188,7 +192,8 @@ In Python, with :mod:`h5py` and :mod:`scipy`:
 
     with h5py.File("instrument.h5", "r") as file:
         A = read_matrix(file["forward"])
-        B = read_matrix(file["backward"])
+        # a file can leave the backprojection out
+        B = read_matrix(file["backward"]) if "backward" in file else None
         vmr = file["vmr"][:]
         variance_read = file["variance_read"][:]
         where = file["where"][:].astype(bool)
@@ -217,7 +222,8 @@ In Python, with :mod:`h5py` and :mod:`scipy`:
     variance = np.where(where, variance, 0)
 
     # the backprojection of the images, a scene for each channel
-    b = B @ y
+    if B is not None:
+        b = B @ y
 
 In MATLAB, whose indices count from one:
 

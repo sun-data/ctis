@@ -1,3 +1,4 @@
+from typing import Any
 import pathlib
 import dataclasses
 import pytest
@@ -113,26 +114,111 @@ def test_save_channel(tmp_path: pathlib.Path) -> None:
 
 
 def test_save_channel_string(tmp_path: pathlib.Path) -> None:
-    """A single name, which is a plain string, is read back as a scalar."""
+    """
+    A single name, which is a plain string, is saved with a length of one
+    along the axis of the channels, as every channel is named.
+    """
     result = dataclasses.replace(_matrices_small(), channel="one channel")
     path = tmp_path / "instrument.h5"
     result.save(path)
 
     loaded = ctis.instruments.InstrumentMatrices.load(path)
 
-    assert loaded.channel.axes == ()
-    assert loaded.channel.ndarray == "one channel"
+    assert loaded.channel.axes == ("channel",)
+    assert loaded.channel.ndarray.tolist() == ["one channel"]
 
 
-def test_save_channel_unsupported(tmp_path: pathlib.Path) -> None:
-    """Names of the channels which are not scalars cannot be saved."""
-    result = dataclasses.replace(
-        _matrices_small(),
-        channel=na.Cartesian2dVectorArray(1, 2),
-    )
+@pytest.mark.parametrize(
+    argnames="channel,error,match",
+    argvalues=[
+        (
+            na.Cartesian2dVectorArray(1, 2),
+            TypeError,
+            "`channel` should be an array of scalars",
+        ),
+        (
+            na.ScalarArray(np.array(["a", "b"]), axes="time"),
+            ValueError,
+            r"`channel` has the axes \('time',\)",
+        ),
+    ],
+    ids=["vector", "another axis"],
+)
+def test_save_channel_unsupported(
+    tmp_path: pathlib.Path,
+    channel: na.AbstractArray,
+    error: type,
+    match: str,
+) -> None:
+    """
+    Names of the channels which are not scalars, or which have an axis other
+    than those of the channels, cannot be saved, and leave nothing behind.
+    """
+    result = dataclasses.replace(_matrices_small(), channel=channel)
 
-    with pytest.raises(TypeError, match="`channel` should be an array of scalars"):
+    with pytest.raises(error, match=match):
         result.save(tmp_path / "instrument.h5")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_coordinates(tmp_path: pathlib.Path) -> None:
+    """
+    The coordinates are saved with every axis that they can vary along, each
+    of length one if they do not vary along it, so that they broadcast
+    against each other as :mod:`numpy` broadcasts arrays.
+    """
+    result = _matrices_small()
+    path = tmp_path / "instrument.h5"
+    result.save(path)
+
+    axes_voxels = ["channel", "wavelength", "scene_x", "scene_y"]
+    axes_images = ["channel", "sensor_x", "sensor_y"]
+
+    with h5py.File(path, "r") as file:
+        scene = file["coordinates/scene"]
+        sensor = file["coordinates/sensor"]
+        for dataset, axes, shape in (
+            (scene["wavelength"], axes_voxels, (1, 4, 1, 1)),
+            (scene["x"], axes_voxels, (1, 1, 9, 1)),
+            (scene["y"], axes_voxels, (1, 1, 1, 9)),
+            (sensor["x"], axes_images, (1, 13, 1)),
+            (sensor["y"], axes_images, (1, 1, 11)),
+        ):
+            assert list(dataset.attrs["axes"]) == axes
+            assert dataset.shape == shape
+
+        x, y = np.broadcast_arrays(scene["x"][()], scene["y"][()])
+
+    # every vertex of the grid, and not only its diagonal
+    assert x.shape == (1, 1, 9, 9)
+    assert np.unique(np.stack([x.ravel(), y.ravel()]), axis=1).shape == (2, 81)
+
+
+def test_save_replaces_whole(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A save which fails while the file is written leaves the file which was
+    at its path as it was, and no other file behind.
+    """
+    result = _matrices_small()
+    path = tmp_path / "instrument.h5"
+    result.save(path)
+    contents = path.read_bytes()
+
+    def broken(*args: Any, **kwargs: Any) -> None:
+        """A write which fails, as one to a full disk does."""
+        raise OSError("no space left on the device")
+
+    monkeypatch.setattr(_matrices, "_write_matrix", broken)
+
+    with pytest.raises(OSError, match="no space left"):
+        result.save(path)
+
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == contents
 
 
 def test_save_units(tmp_path: pathlib.Path) -> None:
@@ -174,7 +260,6 @@ def test_save_units(tmp_path: pathlib.Path) -> None:
         assert "energy" not in file
 
         wavelength = file["coordinates/scene/wavelength"]
-        assert list(wavelength.attrs["axes"]) == ["wavelength"]
         assert u.Unit(wavelength.attrs["unit"]) == u.AA
 
 
@@ -219,3 +304,102 @@ def test_backproject_shape() -> None:
 
     with pytest.raises(ValueError, match="the images should have a shape of"):
         result.backproject(np.ones((2, 3)))
+
+
+def test_units() -> None:
+    """
+    A scene, or images, given as a quantity are converted to the unit of the
+    matrices, and refused in a unit which cannot be converted to it, where a
+    plain array is taken to be in that unit already.
+    """
+    result = _matrices_small()
+
+    rng = np.random.default_rng(0)
+    scene = rng.uniform(1, 2, size=tuple(result.shape_scene.values()))
+    scene_milli = (1000 * scene) << (result.unit_scene / 1000)
+
+    images, variance = result.image(scene)
+    images_milli, variance_milli = result.image(scene_milli)
+
+    assert images.sum() > 0
+    assert np.allclose(images_milli, images, rtol=1e-12, atol=0)
+    assert np.allclose(variance_milli, variance, rtol=1e-12, atol=0)
+
+    images_milli = (1000 * images) << (result.unit_images / 1000)
+    backprojected = result.backproject(images)
+
+    assert np.allclose(
+        result.backproject(images_milli),
+        backprojected,
+        rtol=1e-12,
+        atol=0,
+    )
+
+    with pytest.raises(u.UnitConversionError):
+        result.image(scene << u.m)
+    with pytest.raises(u.UnitConversionError):
+        result.backproject(images << u.m)
+
+
+def test_named_arrays() -> None:
+    """
+    A scene, or images, given as a named array are refused, since their axes
+    can be in any order.
+    """
+    result = _matrices_small()
+
+    scene = na.ScalarArray.zeros(result.shape_scene)
+    images = na.ScalarArray.zeros(result.shape_images)
+
+    with pytest.raises(TypeError, match="the scene should be a plain array"):
+        result.image(scene)
+    with pytest.raises(TypeError, match="the images should be a plain array"):
+        result.backproject(images)
+
+
+class _Distribution:
+    """The metadata of an installed package, as much as is read of it."""
+
+    def __init__(self, version: str, direct_url: None | str) -> None:
+        self.version = version
+        self._direct_url = direct_url
+
+    def read_text(self, filename: str) -> None | str:
+        """The record of where the package was installed from, if any."""
+        assert filename == "direct_url.json"
+        return self._direct_url
+
+
+@pytest.mark.parametrize(
+    argnames="direct_url,expected",
+    argvalues=[
+        (None, "1.2.3"),
+        ('{"url": "file:///ctis", "dir_info": {}}', "1.2.3"),
+        ('{"url": "file:///ctis", "dir_info": {"editable": true}}', "1.2.3, editable"),
+    ],
+    ids=["from an index", "from a directory", "editable"],
+)
+def test_package_version(
+    monkeypatch: pytest.MonkeyPatch,
+    direct_url: None | str,
+    expected: str,
+) -> None:
+    """
+    The version of a package installed in editable mode says so, since its
+    code can have changed since it was installed.
+    """
+
+    def distribution(package: str) -> _Distribution:
+        """The metadata of the package, which is any package."""
+        return _Distribution(version="1.2.3", direct_url=direct_url)
+
+    monkeypatch.setattr(_matrices.importlib.metadata, "distribution", distribution)
+
+    assert _matrices.package_version("ctis") == expected
+
+
+def test_package_version_not_installed() -> None:
+    """A package which is not installed has no version, and says so."""
+    result = _matrices.package_version("a-package-which-is-not-installed")
+
+    assert result == "not installed"
