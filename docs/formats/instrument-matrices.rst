@@ -73,14 +73,20 @@ fastest:
 
 - a scene and the columns of :math:`A`, from the axes
   ``axes_scene``: the axis of the spectral lines, if the scene has several,
-  the wavelength axis, and the two spatial axes;
+  followed by the wavelength axis and the two spatial axes;
 - the images, the rows of :math:`A` and the columns of :math:`B`, from the
-  axes ``axes_channel`` followed by ``axes_sensor``;
+  axes ``axes_channel`` followed by ``axes_sensor``, the two spatial axes;
 - the scene of each channel, the rows of :math:`B`, from the axes
   ``axes_channel`` followed by ``axes_scene``.
 
-So the voxels of each spectral line are a contiguous block of the columns of
-:math:`A`.
+So the images of each channel are a contiguous block of the rows of
+:math:`A`, and the voxels of each spectral line a contiguous block of its
+columns.
+The order of the wavelength axis and the two spatial axes of a scene, and of
+the two spatial axes of the images, is chosen when the matrices are
+computed, with the arguments ``axes_scene`` and ``axes_sensor`` of
+:meth:`~ctis.instruments.AbstractLinearInstrument.matrices`, so a reader
+takes it from the attributes ``axes_scene`` and ``axes_sensor`` of the file.
 The lengths of the axes are in ``shape_scene``, ``shape_channel`` and
 ``shape_sensor``.
 
@@ -88,6 +94,10 @@ Libraries for languages whose arrays are in column-major order, such as
 MATLAB and IDL, give an array read from the file with its axes in reverse
 order.
 Flattened as it is, such an array is in the order above.
+So code which indexes a scene ``[x, y, wavelength]`` and the images
+``[x, y, channel]``, with :math:`x` varying fastest, needs matrices computed
+with the wavelength axis first in ``axes_scene`` and the axes of :math:`y`
+before those of :math:`x`.
 
 Contents of the file
 --------------------
@@ -124,9 +134,9 @@ The other arrays are datasets, with two attributes:
         - ``axes_line`` and ``shape_line``, the axis of the spectral lines
           and its length, both empty for a scene of one band of wavelengths;
         - ``axes_scene`` and ``shape_scene``, the axes of a scene and their
-          lengths;
+          lengths, in the order it is flattened in;
         - ``axes_sensor`` and ``shape_sensor``, the two spatial axes of an
-          image and their lengths;
+          image and their lengths, in the order it is flattened in;
         - ``unit_scene`` and ``unit_images``, the units of a scene and of the
           images.
     * - ``/forward``

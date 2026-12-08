@@ -90,6 +90,42 @@ def test_pixel() -> None:
     assert np.array_equal(result, channel * shape[2] + pixel)
 
 
+def test_reordered() -> None:
+    """
+    Flat indices into an array point to the same elements of the array with
+    its axes in another order, and are left as they are for the same order.
+    """
+    shape = dict(a=2, b=3, c=5)
+    values = np.arange(30).reshape(2, 3, 5)
+    index = np.array([0, 7, 29, 13])
+
+    result = _matrices._reordered(index, shape=shape, axes=("c", "a", "b"))
+
+    assert np.array_equal(
+        np.transpose(values, (2, 0, 1)).reshape(-1)[result],
+        values.reshape(-1)[index],
+    )
+    assert _matrices._reordered(index, shape=shape, axes=tuple(shape)) is index
+
+
+def test_transposed() -> None:
+    """
+    A copy of an array with its axes in another order, which keeps the axes
+    of length one which it broadcasts along.
+    """
+    shape = dict(a=2, b=3, c=5)
+    a = np.arange(10.0).reshape(2, 1, 5)
+
+    result = _matrices.transposed(a, shape=shape, axes=("c", "a", "b"))
+
+    assert np.array_equal(result, np.transpose(a, (2, 0, 1)))
+    assert result.flags.c_contiguous
+    assert not np.shares_memory(
+        _matrices.transposed(a, shape=shape, axes=tuple(shape)),
+        a,
+    )
+
+
 def test_save_channel(tmp_path: pathlib.Path) -> None:
     """
     The names of the channels are saved as strings, and read back as the

@@ -1458,9 +1458,10 @@ class AbstractTestAbstractLinearInstrument(
         result = a.matrices(dtype)
         operators = a._operators(dtype)
 
-        shape_scene = operators.shape_scene
-        shape_images = operators.shape_images
-        shape_voxels = operators.shape_channel | shape_scene
+        # in the order of the matrices, which the operators need not share
+        shape_scene = result.shape_scene
+        shape_images = result.shape_images
+        shape_voxels = result.shape_channel | shape_scene
         num_scene = math.prod(shape_scene.values())
         num_images = math.prod(shape_images.values())
         num_voxels = math.prod(shape_voxels.values())
@@ -1479,9 +1480,9 @@ class AbstractTestAbstractLinearInstrument(
 
         assert result.shape_channel == operators.shape_channel
         assert result.shape_line == operators.shape_line
-        assert result.shape_scene == shape_scene
+        assert result.shape_scene == operators.shape_scene
         assert result.shape_sensor == operators.shape_sensor
-        assert result.shape_images == shape_images
+        assert result.shape_images == operators.shape_images
         assert result.num_channel == a.num_channel
         assert result.num_line == operators.num_line
         assert result.unit_scene == operators.unit_scene
@@ -1726,6 +1727,131 @@ class AbstractTestAbstractLinearInstrument(
             assert "backward" not in file
 
         assert ctis.instruments.InstrumentMatrices.load(path).backward is None
+
+    def test_matrices_axes(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+        tmp_path: pathlib.Path,
+    ) -> None:
+        """
+        Matrices whose scene and images have their axes in another order,
+        after those of the lines and of the channels, are those in the
+        default order with their axes transposed, and keep that order in a
+        file.
+        """
+        expected = a.matrices()
+
+        axis_x, axis_y = a.axis_scene_xy
+        axes_scene = (axis_y, axis_x, a.axis_wavelength)
+        axes_sensor = tuple(reversed(a.axis_sensor_xy))
+        result = a.matrices(axes_scene=axes_scene, axes_sensor=axes_sensor)
+
+        axes_line = tuple(expected.shape_line)
+        axes_channel = tuple(expected.shape_channel)
+        assert tuple(result.shape_scene) == axes_line + axes_scene
+        assert tuple(result.shape_sensor) == axes_sensor
+        assert result.shape_channel == expected.shape_channel
+
+        def transpose(
+            values: np.ndarray,
+            shape: dict[str, int],
+            axes: tuple[str, ...],
+        ) -> np.ndarray:
+            """`values`, with the axes of `shape`, with them in another order."""
+            order = tuple(shape)
+            return np.transpose(values, [order.index(ax) for ax in axes])
+
+        shape_scene = expected.shape_scene
+        shape_images = expected.shape_images
+        shape_voxels = expected.shape_channel | shape_scene
+        axes_scene = tuple(result.shape_scene)
+        axes_images = tuple(result.shape_images)
+        axes_voxels = axes_channel + axes_scene
+
+        rng = np.random.default_rng(0)
+        scene = rng.uniform(1, 2, size=tuple(shape_scene.values()))
+        images, variance = expected.image(scene)
+
+        scene_result = transpose(scene, shape_scene, axes_scene)
+        images_result, variance_result = result.image(scene_result)
+
+        rtol = 1e-10
+        _assert_allclose(
+            images_result, transpose(images, shape_images, axes_images), rtol
+        )
+        _assert_allclose(
+            variance_result, transpose(variance, shape_images, axes_images), rtol
+        )
+        _assert_allclose(
+            result.backproject(images_result),
+            transpose(expected.backproject(images), shape_voxels, axes_voxels),
+            rtol,
+        )
+
+        for name in ("where", "variance_read"):
+            assert np.array_equal(
+                getattr(result, name),
+                transpose(getattr(expected, name), shape_images, axes_images),
+            )
+        if expected.energy is not None:
+            assert np.array_equal(
+                result.energy,
+                transpose(expected.energy, shape_scene, axes_scene),
+            )
+
+        # a file keeps the order, for ctis and for a code without it
+        path = tmp_path / "instrument.h5"
+        result.save(path)
+        _assert_same_matrices(ctis.instruments.InstrumentMatrices.load(path), result)
+
+        contents = _read_plain(path)
+        images_plain, variance_plain = _image_plain(contents, scene_result)
+        _assert_allclose(images_plain, images_result, rtol)
+        _assert_allclose(variance_plain, variance_result, rtol)
+
+    def test_matrices_axes_default(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+    ) -> None:
+        """
+        By default, the axes of a scene and of the images are in the order of
+        the axes which the instrument names.
+        """
+        result = a.matrices(backward=False)
+
+        assert tuple(result.shape_scene) == (
+            *result.shape_line,
+            a.axis_wavelength,
+            *a.axis_scene_xy,
+        )
+        assert tuple(result.shape_images) == (*a._axis_channel, *a.axis_sensor_xy)
+
+    def test_matrices_axes_invalid(
+        self,
+        a: ctis.instruments.AbstractLinearInstrument,
+    ) -> None:
+        """
+        An order which leaves out an axis, repeats one, has one which it does
+        not order, such as that of the lines, or is a string, is refused.
+        """
+        axis_x, axis_y = a.axis_scene_xy
+        sensor_x, sensor_y = a.axis_sensor_xy
+        cases = [
+            dict(axes_scene=(a.axis_wavelength, axis_x)),
+            dict(axes_scene=(a.axis_wavelength, axis_x, axis_x)),
+            dict(axes_scene=(a.axis_wavelength, axis_x, axis_y, "time")),
+            dict(axes_scene=a.axis_wavelength),
+            dict(axes_sensor=(sensor_y,)),
+            dict(axes_sensor=(sensor_x, sensor_x)),
+            dict(axes_sensor=sensor_x + sensor_y),
+        ]
+        if a.axis_line is not None:
+            axes = (a.axis_line, a.axis_wavelength, axis_x, axis_y)
+            cases.append(dict(axes_scene=axes))
+
+        for kwargs in cases:
+            with pytest.raises(ValueError, match="should hold each of the axes"):
+                a.matrices(**kwargs)
 
 
 velocity = na.linspace(-500, 500, axis="wavelength", num=21) * u.km / u.s
@@ -3149,6 +3275,42 @@ def test_matrices_unsupported() -> None:
 
     with pytest.raises(ValueError, match=message):
         a.matrices()
+
+
+def test_matrices_axes_grid() -> None:
+    """
+    By default, the axes of a scene are in the order of the axes which the
+    instrument names, even if the arrays of its grid have them in another
+    order, and the matrices have entries at the same places as those of the
+    same grid with its arrays in that order.
+    """
+    position = instrument_ideal.coordinates_scene.position
+    shape = na.shape(position)
+    shape_xy = dict(scene_y=shape["scene_y"], scene_x=shape["scene_x"])
+    position = na.Cartesian2dVectorArray(
+        x=na.broadcast_to(position.x, shape_xy),
+        y=na.broadcast_to(position.y, shape_xy),
+    )
+    a = dataclasses.replace(
+        instrument_ideal,
+        coordinates_scene=dataclasses.replace(
+            instrument_ideal.coordinates_scene,
+            position=position,
+        ),
+    )
+    assert tuple(a._operators().shape_scene) == ("wavelength", "scene_y", "scene_x")
+
+    result = a.matrices()
+    expected = instrument_ideal.matrices()
+
+    assert tuple(result.shape_scene) == ("wavelength", "scene_x", "scene_y")
+    assert tuple(result.shape_scene) == tuple(expected.shape_scene)
+    for name in ("forward", "backward"):
+        matrix = getattr(result, name)
+        matrix_expected = getattr(expected, name)
+        assert matrix.shape == matrix_expected.shape
+        assert np.array_equal(matrix.indptr, matrix_expected.indptr)
+        assert np.array_equal(matrix.indices, matrix_expected.indices)
 
 
 def _instrument_optika(

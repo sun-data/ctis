@@ -22,6 +22,7 @@ __all__ = [
     "fold_backward",
     "fold_forward",
     "package_version",
+    "transposed",
 ]
 
 
@@ -116,7 +117,63 @@ def _pixel(
     return (index // (num_line * num_pixel)) * num_pixel + index % num_pixel
 
 
-def fold_forward(operators: Operators) -> scipy.sparse.csr_array:
+def _reordered(
+    index: np.ndarray,
+    shape: dict[str, int],
+    axes: tuple[str, ...],
+) -> np.ndarray:
+    """
+    Flat indices into an array, as flat indices into the same array with its
+    axes in another order, both in row-major order.
+
+    Parameters
+    ----------
+    index
+        Flat indices into an array with the axes of `shape`, in order.
+    shape
+        The axes of the array and their lengths.
+    axes
+        The same axes, in the order of the array that the result indexes.
+    """
+    if tuple(shape) == axes:
+        return index
+
+    coordinates = np.unravel_index(index, tuple(shape.values()))
+    coordinates = dict(zip(shape, coordinates))
+
+    return np.ravel_multi_index(
+        tuple(coordinates[ax] for ax in axes),
+        tuple(shape[ax] for ax in axes),
+    )
+
+
+def transposed(
+    a: np.ndarray,
+    shape: dict[str, int],
+    axes: tuple[str, ...],
+) -> np.ndarray:
+    """
+    A copy of an array with its axes in another order.
+
+    Parameters
+    ----------
+    a
+        The array, with an axis for each of the axes of `shape`, in order,
+        of the length given there or of length one.
+    shape
+        The axes of the array and their lengths.
+    axes
+        The same axes, in the order of the result.
+    """
+    order = tuple(shape)
+    return np.transpose(a, [order.index(ax) for ax in axes]).copy()
+
+
+def fold_forward(
+    operators: Operators,
+    axes_scene: tuple[str, ...],
+    axes_sensor: tuple[str, ...],
+) -> scipy.sparse.csr_array:
     """
     The matrix of the forward model of an instrument, with the factors
     around it folded into its entries, which takes a scene to the signal of
@@ -133,6 +190,12 @@ def fold_forward(operators: Operators) -> scipy.sparse.csr_array:
     ----------
     operators
         The operators of the instrument.
+    axes_scene
+        The axes of the scene of the operators, in the order of the columns
+        of the result.
+    axes_sensor
+        The axes of the sensor of the operators, in the order of the rows of
+        the result, after those of the channels.
     """
     matrix = operators.forward
 
@@ -159,8 +222,20 @@ def fold_forward(operators: Operators) -> scipy.sparse.csr_array:
     if operators.where is not None:
         kept = _gather(operators.where, dims_images, pixel)
 
+    # the pixels and the voxels, in the order of the result
+    pixel = _reordered(
+        index=pixel[kept],
+        shape=operators.shape_images,
+        axes=tuple(operators.shape_channel) + axes_sensor,
+    )
+    voxel = _reordered(
+        index=columns[kept] % num_voxel,
+        shape=operators.shape_scene,
+        axes=axes_scene,
+    )
+
     result = scipy.sparse.coo_array(
-        (data[kept], (pixel[kept], columns[kept] % num_voxel)),
+        (data[kept], (pixel, voxel)),
         shape=(math.prod(dims_images), num_voxel),
     )
     result = result.tocsr()
@@ -169,7 +244,11 @@ def fold_forward(operators: Operators) -> scipy.sparse.csr_array:
     return result
 
 
-def fold_backward(operators: Operators) -> scipy.sparse.csr_array:
+def fold_backward(
+    operators: Operators,
+    axes_scene: tuple[str, ...],
+    axes_sensor: tuple[str, ...],
+) -> scipy.sparse.csr_array:
     """
     The matrix of the backprojection of an instrument, with the factors
     around it folded into its entries, which takes the images of every
@@ -184,6 +263,12 @@ def fold_backward(operators: Operators) -> scipy.sparse.csr_array:
     ----------
     operators
         The operators of the instrument.
+    axes_scene
+        The axes of the scene of the operators, in the order of the rows of
+        the result, after those of the channels.
+    axes_sensor
+        The axes of the sensor of the operators, in the order of the columns
+        of the result, after those of the channels.
     """
     matrix = operators.backward
 
@@ -207,8 +292,21 @@ def fold_backward(operators: Operators) -> scipy.sparse.csr_array:
     if operators.where is not None:
         kept = _gather(operators.where, dims_images, pixel)
 
+    # the voxels and the pixels, in the order of the result
+    axes_channel = tuple(operators.shape_channel)
+    voxel = _reordered(
+        index=rows[kept],
+        shape=operators.shape_channel | operators.shape_scene,
+        axes=axes_channel + axes_scene,
+    )
+    pixel = _reordered(
+        index=pixel[kept],
+        shape=operators.shape_images,
+        axes=axes_channel + axes_sensor,
+    )
+
     result = scipy.sparse.coo_array(
-        (data[kept], (rows[kept], pixel[kept])),
+        (data[kept], (voxel, pixel)),
         shape=(matrix.indptr.size - 1, math.prod(dims_images)),
     )
     result = result.tocsr()
@@ -562,13 +660,19 @@ class InstrumentMatrices:
 
     shape_scene: dict[str, int]
     """
-    The axes of a scene and their lengths: the axis of the spectral lines,
-    if the scene has several, followed by the wavelength axis and the two
-    spatial axes.
+    The axes of a scene and their lengths, in the order of the flattened
+    scene: the axis of the spectral lines, if the scene has several,
+    followed by the wavelength axis and the two spatial axes, in the order
+    which :meth:`~ctis.instruments.AbstractLinearInstrument.matrices` was
+    given.
     """
 
     shape_sensor: dict[str, int]
-    """The two spatial axes of an image and their lengths."""
+    """
+    The two spatial axes of an image and their lengths, in the order of the
+    flattened images, which
+    :meth:`~ctis.instruments.AbstractLinearInstrument.matrices` was given.
+    """
 
     unit_scene: u.UnitBase
     """The unit of a scene."""
