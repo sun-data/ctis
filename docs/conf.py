@@ -121,7 +121,12 @@ html_theme_options = {
     ],
     "analytics": {
         "google_analytics_id": "G-29NL9HVHYG",
-    }
+    },
+    # Put the links to the pages in one dropdown in the header.
+    # Side by side, their long titles wrap the header onto three rows,
+    # which take up a fifth of a laptop screen on every page.
+    "header_links_before_dropdown": 0,
+    "header_dropdown_text": "Contents",
 }
 
 # https://github.com/readthedocs/readthedocs.org/issues/2569
