@@ -1,12 +1,13 @@
-from typing import TYPE_CHECKING
 import abc
+import math
 import warnings
 import dataclasses
 import numpy as np
 import astropy.units as u
 import named_arrays as na
 import ctis
-from ..._torch import _torch
+from ctis.instruments import InstrumentMatrices
+from ctis.instruments._operators import aligned, unaligned
 from .._iterative import AbstractIterativeInverter, IterativeInversionResult
 
 __all__ = [
@@ -17,31 +18,37 @@ __all__ = [
     "RegressionInversionResult",
 ]
 
-if TYPE_CHECKING:  # pragma: nocover
-    import torch
 
-
-def _sum(a: "torch.Tensor") -> float:
+def _sum(a: np.ndarray) -> float:
     """
-    Sum every element of a tensor in double precision.
+    Sum every element of an array in double precision.
 
     The merit function and the duality gap are differences of large sums,
     which lose most of their significant figures if accumulated in single
     precision.
     """
-    return a.double().sum().item()
+    return float(np.sum(a, dtype=np.float64))
 
 
 def _pearsonr(
-    a: "torch.Tensor",
-    b: "torch.Tensor",
-    dim: tuple[int, ...],
-) -> "torch.Tensor":
-    """Pearson's correlation coefficient of two tensors along `dim`."""
-    a = a - a.mean(dim, keepdim=True)
-    b = b - b.mean(dim, keepdim=True)
-    norm = ((a * a).sum(dim) * (b * b).sum(dim)).sqrt()
-    return (a * b).sum(dim) / norm
+    a: np.ndarray,
+    b: np.ndarray,
+    where: np.ndarray,
+) -> np.ndarray:
+    """
+    Pearson's correlation coefficient of two arrays along their last axis,
+    over the elements where `where` is true.
+
+    It is not a number where either array is constant.
+    """
+    count = np.maximum(np.count_nonzero(where, axis=~0, keepdims=True), 1)
+    a = np.where(where, a, 0)
+    b = np.where(where, b, 0)
+    a = np.where(where, a - a.sum(~0, keepdims=True, dtype=np.float64) / count, 0)
+    b = np.where(where, b - b.sum(~0, keepdims=True, dtype=np.float64) / count, 0)
+    norm = np.sqrt((a * a).sum(~0) * (b * b).sum(~0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (a * b).sum(~0) / norm
 
 
 @dataclasses.dataclass
@@ -124,10 +131,16 @@ class ElasticNetInverter(
     and if :math:`\rho < 1` it has exactly one minimum,
     which is found regardless of the initial guess.
 
-    The forward model of :attr:`instrument` is assembled into a sparse
-    :class:`~ctis.Regridder`, so the whole iteration can run on a GPU.
+    The forward model of :attr:`instrument` is the sparse matrix that
+    :meth:`~ctis.instruments.AbstractLinearInstrument.matrices` gives,
+    and the iteration runs on it and on its exact transpose,
+    as :mod:`scipy` arrays.
     Each iteration applies the forward model once and its exact transpose once.
     :meth:`~ctis.instruments.AbstractInstrument.backproject` is never used.
+
+    The pixels which the instrument does not model, see
+    :attr:`~ctis.instruments.AbstractInstrument.where_sensor`, have no part
+    in the inversion, whatever the images hold there.
 
     The step taken by each voxel is set by a separable quadratic surrogate of
     the first term of the merit function :cite:p:`Erdogan1999`,
@@ -277,7 +290,11 @@ class ElasticNetInverter(
 
     This must be broadcastable to the voxels of
     :attr:`~ctis.instruments.AbstractInstrument.coordinates_scene`
-    and convertible to :attr:`unit_scene`.
+    and convertible to :attr:`unit_scene`, or to a unit of energy for an
+    instrument whose matrices take a scene in photons and can take one in
+    units of energy, see :attr:`~ctis.instruments.InstrumentMatrices.energy`.
+    It can be given with its coordinates, which must then be those of the
+    instrument.
 
     The prior only chooses among the scenes which fit the measurement
     comparably well.
@@ -314,6 +331,12 @@ class ElasticNetInverter(
     the minimum, so the iteration is also considered converged once the merit
     function decreases by less than :math:`T` times its value between
     evaluations of the duality gap.
+
+    The iteration is also converged once the duality gap is within the
+    rounding error of its own computation, as it is when the merit function
+    is as small as rounding allows, such as for a measurement which the
+    :attr:`prior` fits to within rounding, since no iteration can make it
+    smaller.
     """
 
     unit: None | u.UnitBase = None
@@ -352,8 +375,11 @@ class ElasticNetInverter(
     used.
     Otherwise the instrument's own noise model is evaluated on the `measured`
     signal: the variance is taken to be the read noise plus a term
-    proportional to the measurement, with both coefficients found by asking
-    the instrument for the uncertainty of an empty and of a uniform scene.
+    proportional to the measurement, with both coefficients taken from the
+    noise model of the sparse matrices of the instrument, see
+    :class:`~ctis.instruments.InstrumentMatrices`.
+    If the scene has several spectral lines, the term proportional to the
+    measurement weighs the lines by what a uniform scene brings from each.
     A pixel which measured less than one photon is assigned the variance of
     one photon, otherwise empty pixels would carry no weight at all.
 
@@ -371,18 +397,16 @@ class ElasticNetInverter(
     A pixel whose variance is zero is ignored.
     """
 
-    device: None | str = dataclasses.field(default=None, kw_only=True)
+    dtype: type = dataclasses.field(default=np.float64, kw_only=True)
     """
-    The :mod:`torch` device on which to perform the iteration.
+    The precision of the iteration,
+    :obj:`numpy.float64` or :obj:`numpy.float32`.
 
-    If :obj:`None`, a CUDA device is used if one is available.
-    """
-
-    dtype: "None | torch.dtype" = dataclasses.field(default=None, kw_only=True)
-    """
-    The floating-point type used during the iteration.
-
-    If :obj:`None`, :obj:`torch.float32` is used.
+    In single precision, the scenes, the images and the sparse matrix of the
+    instrument take half the memory, which the largest problems need,
+    and the solution is given in single precision.
+    The merit function and the duality gap are still accumulated in double
+    precision.
     """
 
     def __post_init__(self):
@@ -393,6 +417,13 @@ class ElasticNetInverter(
         if not (0 <= self.l1_ratio <= 1):
             raise ValueError(
                 f"`l1_ratio` must be between 0 and 1, got {self.l1_ratio!r}."
+            )
+
+        # `None` is not a precision, though `numpy.dtype` takes it for one
+        if self.dtype is None or np.dtype(self.dtype) not in (np.float32, np.float64):
+            raise ValueError(
+                f"`dtype` must be `numpy.float32` or `numpy.float64`, "
+                f"got {self.dtype}."
             )
 
         instrument = self.instrument
@@ -407,226 +438,243 @@ class ElasticNetInverter(
         """
         The natural unit of the reconstructed scene, a spectral radiance.
 
-        This is derived from the units of
-        :attr:`~ctis.instruments.AbstractLinearInstrument.response`, so an
-        instrument whose forward model consumes a photon radiance yields a
-        photon radiance, and one which consumes an energy radiance yields an
+        This is the unit of a scene of the sparse matrices of
+        :attr:`instrument`, see
+        :attr:`~ctis.instruments.InstrumentMatrices.unit_scene`, so an
+        instrument whose matrices take a photon radiance yields a photon
+        radiance, and one whose matrices take an energy radiance yields an
         energy radiance.
+
+        Raises
+        ------
+        ValueError
+            If :attr:`instrument` cannot be expressed as a pair of sparse
+            matrices.
         """
-        scale_input, scale_output = self.instrument.response
-        unit = na.unit_normalized(scale_input) * na.unit_normalized(scale_output)
-        result = u.electron / unit
-
-        # express the result in a conventional radiance unit if possible
-        for candidate in (
-            u.erg / (u.cm**2 * u.sr * u.s * u.AA),
-            u.ph / (u.cm**2 * u.sr * u.s * u.AA),
-        ):
-            if result.is_equivalent(candidate):
-                return candidate
-
-        return result  # pragma: nocover
-
-    @property
-    def _unit(self) -> u.UnitBase:
-        """The unit of the reconstructed scene, with the default resolved."""
-        if self.unit is not None:
-            return self.unit
-        return self.unit_scene
-
-    @property
-    def _axes_scene(self) -> tuple[str, ...]:
-        """The logical axes of the tensors which represent a scene."""
         instrument = self.instrument
-        return (instrument.axis_wavelength, *instrument.axis_scene_xy)
 
-    def _regridder(self) -> "ctis.Regridder":
-        """Assemble the weights of the instrument into a sparse operator."""
-        instrument = self.instrument
-        return ctis.Regridder.from_weights(
-            weights=instrument.weights,
-            axis_input=tuple(instrument.axis_scene_xy),
-            axis_output=tuple(instrument.axis_sensor_xy),
-            device=self.device,
-            dtype=self.dtype,
-        )
-
-    def _axes_images(self, regridder: "ctis.Regridder") -> tuple[str, ...]:
-        """The logical axes of the tensors which represent the images."""
-        instrument = self.instrument
-        axis_wavelength = instrument.axis_wavelength
-        axes = tuple(ax for ax in regridder.axis_block if ax != axis_wavelength)
-        return axes + tuple(instrument.axis_sensor_xy)
-
-    def _operator(self, regridder: "ctis.Regridder"):
-        r"""
-        The noiseless forward model of the instrument and its exact transpose,
-        as a pair of functions which operate on :mod:`torch` tensors.
-
-        The first function maps a scene in units of :attr:`unit`,
-        with axes :attr:`_axes_scene`, into images in electrons,
-        with axes :meth:`_axes_images`.
-        The second function is the transpose of the first.
-        """
-        torch = _torch()
-
-        instrument = self.instrument
-        axis_wavelength = instrument.axis_wavelength
-
-        device = regridder.device
-        dtype = regridder.dtype
-        axis_block = regridder.axis_block
-
-        index_wavelength = axis_block.index(axis_wavelength)
-        index_other = tuple(i for i in range(len(axis_block)) if i != index_wavelength)
-
-        scale_input, scale_output = instrument.response
-
-        # attach the unit of the scene to the first factor and express it in
-        # whichever unit makes the second factor yield electrons.
-        scale_input = scale_input * self._unit
-        scale_input = scale_input.to(u.electron / na.unit_normalized(scale_output))
-
-        # align both factors to the layout of the regridder, leaving axes of
-        # unit length to be broadcast, since the second factor is otherwise
-        # as large as the unintegrated images.
-        scale_input = na.value(
-            na.as_named_array(scale_input).ndarray_aligned(regridder.axes_values_input)
-        )
-        scale_output = na.value(
-            na.as_named_array(scale_output).ndarray_aligned(
-                regridder.axes_values_output
-            )
-        )
-
-        def _tensor(array: np.ndarray) -> "torch.Tensor":
-            return torch.as_tensor(np.ascontiguousarray(array)).to(
-                device=device,
-                dtype=dtype,
+        operators = instrument._operators(self.dtype)
+        if operators is None:
+            reason = instrument._operators_reason(self.dtype)
+            raise ValueError(
+                f"This instrument cannot be expressed as a pair of sparse "
+                f"matrices: {reason}."
             )
 
-        scale_input = _tensor(scale_input)
-        scale_output = _tensor(scale_output)
+        return operators.unit_scene
 
-        shape_input = regridder.shape_values_input
-        shape_output = regridder.shape_values_output
+    @staticmethod
+    def _unit_energy(matrices: InstrumentMatrices) -> None | u.UnitBase:
+        """
+        The unit of a scene in units of energy, which is divided by the
+        energy of the photons of each voxel before it is given to the
+        matrices, or :obj:`None` if the matrices do not take a scene that
+        way, see :attr:`~ctis.instruments.InstrumentMatrices.energy`.
 
-        # the scene does not depend on the block axes other than wavelength
-        shape_view = tuple(
-            shape_input[i] if i == index_wavelength else 1
-            for i in range(len(axis_block))
-        )
-        shape_view = shape_view + shape_input[len(axis_block) :]
-
-        def forward(scene: "torch.Tensor") -> "torch.Tensor":
-            cube = scene.reshape(shape_view) * scale_input
-            cube = cube.expand(shape_input)
-            result = regridder(cube) * scale_output
-            return result.sum(index_wavelength)
-
-        def transpose(images: "torch.Tensor") -> "torch.Tensor":
-            cube = images.unsqueeze(index_wavelength) * scale_output
-            cube = cube.expand(shape_output)
-            result = regridder.adjoint(cube) * scale_input
-            if index_other:
-                result = result.sum(index_other)
-            return result
-
-        return forward, transpose
+        Parameters
+        ----------
+        matrices
+            The sparse matrices of the instrument.
+        """
+        if matrices.energy is None:
+            return None
+        return matrices.unit_scene * matrices.unit_energy
 
     def _array_scene(
         self,
-        regridder: "ctis.Regridder",
+        matrices: InstrumentMatrices,
         a: u.Quantity | na.AbstractScalar | na.AbstractFunctionArray,
-        unit: None | u.UnitBase,
+        name: str,
+        dimensionless: bool = False,
     ) -> np.ndarray:
         """
         Broadcast a quantity defined on the voxels of the scene into a plain
-        array with axes :attr:`_axes_scene`.
-        """
-        if isinstance(a, na.AbstractFunctionArray):
-            a = a.outputs
-        axes = self._axes_scene
-        shape = {ax: regridder.shape_input[ax] for ax in axes}
-        a = na.broadcast_to(na.as_named_array(a), shape)
-        a = u.Quantity(a.ndarray_aligned(axes))
-        if unit is None:
-            return a.to_value(u.dimensionless_unscaled)
-        return a.to_value(unit)
+        array with one axis, the voxels in the order of the columns of the
+        matrix of the forward model, in units of the scene of the matrices.
 
-    def _scene(self, outputs: np.ndarray) -> na.FunctionArray:
-        """Express a plain array with axes :attr:`_axes_scene` as a scene."""
-        return na.FunctionArray(
-            inputs=self.instrument.coordinates_scene,
-            outputs=na.ScalarArray(
-                ndarray=outputs << self._unit,
-                axes=self._axes_scene,
-            ),
+        A quantity in units of energy, for matrices which take a scene in
+        photons, is divided by the energy of the photons of each voxel, as
+        the instrument itself takes such a scene.
+
+        Parameters
+        ----------
+        matrices
+            The sparse matrices of the instrument.
+        a
+            The quantity, as an array, or as a function of the coordinates
+            of the scene, which are then checked against those of
+            :attr:`instrument`.
+        name
+            What an error calls the quantity.
+        dimensionless
+            Whether the quantity is a dimensionless number rather than a
+            scene.
+        """
+        instrument = self.instrument
+
+        if isinstance(a, na.AbstractFunctionArray):
+            a = instrument._values_scene(a, name=name)
+
+        shape = matrices.shape_scene
+        dims = tuple(shape.values())
+
+        unit = u.dimensionless_unscaled if dimensionless else matrices.unit_scene
+        unit_energy = None if dimensionless else self._unit_energy(matrices)
+
+        result = aligned(a, shape=shape, unit=unit, dtype=np.float64)
+        energy = None
+        if result is None and unit_energy is not None:
+            result = aligned(a, shape=shape, unit=unit_energy, dtype=np.float64)
+            energy = matrices.energy
+
+        if result is None:
+            reason = unaligned(a, shape=shape, unit=unit)
+            raise ValueError(f"`{name}` {reason}.")
+
+        result = np.broadcast_to(result, dims)
+        if energy is not None:
+            result = result / energy
+
+        return np.array(result, dtype=self.dtype).reshape(-1)
+
+    def _factor_unit(
+        self,
+        matrices: InstrumentMatrices,
+    ) -> tuple[u.UnitBase, float, None | np.ndarray]:
+        """
+        The unit of the reconstructed scene, and what to multiply a scene in
+        units of the scene of the matrices by to express it in that unit:
+        a number, and the energy of the photons of each voxel, as an array
+        with one axis like the voxels, if the unit is one of energy and the
+        matrices take a scene in photons, or :obj:`None` otherwise.
+
+        Parameters
+        ----------
+        matrices
+            The sparse matrices of the instrument.
+        """
+        unit_scene = matrices.unit_scene
+
+        unit = unit_scene if self.unit is None else self.unit
+
+        if unit.is_equivalent(unit_scene):
+            return unit, unit_scene.to(unit), None
+
+        unit_energy = self._unit_energy(matrices)
+        if unit_energy is not None and unit.is_equivalent(unit_energy):
+            dims = tuple(matrices.shape_scene.values())
+            energy = np.broadcast_to(matrices.energy, dims).reshape(-1)
+            return unit, unit_energy.to(unit), energy
+
+        units = f"`{unit_scene}`"
+        if unit_energy is not None:
+            units = f"{units} or `{unit_energy}`"
+        raise ValueError(
+            f"`unit` is `{unit}`, which cannot be converted to the unit of a "
+            f"scene of the instrument, {units}."
         )
 
     def _variance(
         self,
-        images: na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
+        outputs: na.AbstractScalar,
+        matrices: InstrumentMatrices,
         data: np.ndarray,
-        axes: tuple[str, ...],
-        scene_uniform: np.ndarray,
+        where: np.ndarray,
     ) -> np.ndarray:
         """
-        The variance of every measurement, in electrons squared.
+        The variance of every measurement, in units of the images of the
+        matrices squared, as an array with an axis for the channels and one
+        for the pixels of each channel, which is zero in every pixel that the
+        instrument does not model.
 
         Parameters
         ----------
-        images
-            The observed images.
+        outputs
+            The values of the observed images.
+        matrices
+            The sparse matrices of the instrument.
         data
-            The nominal value of the observed images in electrons,
-            aligned to `axes`.
-        axes
-            The logical axes of the result.
-        scene_uniform
-            A uniform scene which reproduces the total measured signal.
+            The nominal value of the observed images, as an array with an
+            axis for the channels and one for the pixels of each channel.
+        where
+            Whether the instrument models each pixel, as an array like
+            `data`.
         """
-        outputs = images.outputs
+        shape_images = matrices.shape_images
+        dims_images = tuple(shape_images.values())
+        unit_images = matrices.unit_images
 
+        num_channel, num_pixel = data.shape
+
+        width = None
+        name = "uncertainty"
         if self.uncertainty is not None:
-            width = na.as_named_array(self.uncertainty).ndarray_aligned(axes)
-            variance = np.square(u.Quantity(width).to_value(u.electron))
+            width = self.uncertainty
         elif isinstance(outputs, na.AbstractUncertainScalarArray):
-            width = outputs.width.ndarray_aligned(axes)
-            variance = np.square(u.Quantity(width).to_value(u.electron))
+            width = outputs.width
+            name = "uncertainty of the images"
+
+        if width is not None:
+            result = aligned(width, shape=shape_images, unit=unit_images)
+            if result is None:
+                reason = unaligned(width, shape=shape_images, unit=unit_images)
+                raise ValueError(f"The {name} {reason}.")
+            result = np.broadcast_to(result, dims_images)
+            variance = np.square(result).reshape(num_channel, num_pixel)
+
         else:
-            instrument = self.instrument
+            variance_read = np.broadcast_to(matrices.variance_read, dims_images)
+            variance_read = variance_read.reshape(num_channel, num_pixel)
 
-            def _noise(scene: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                result = instrument.image(
-                    self._scene(scene),
-                    noise=False,
-                    uncertainty=True,
-                ).outputs
-                nominal = u.Quantity(result.nominal.ndarray_aligned(axes))
-                width = u.Quantity(result.width.ndarray_aligned(axes))
-                return nominal.to_value(u.electron), width.to_value(u.electron)
-
-            # the variance of shot noise is proportional to the signal, so
-            # two evaluations of the noise model determine it for any signal.
-            _, width_empty = _noise(np.zeros_like(scene_uniform))
-            nominal, width = _noise(scene_uniform)
-
-            variance_read = np.square(width_empty)
-            where = nominal > 0
-            slope = np.divide(
-                np.square(width) - variance_read,
-                nominal,
-                out=np.zeros_like(nominal),
-                where=where,
+            num_line = matrices.num_line
+            vmr = np.broadcast_to(
+                matrices.vmr,
+                tuple(matrices.shape_channel.values())
+                + tuple(matrices.shape_line.values()),
             )
-            slope = np.where(where, slope, np.max(slope, initial=0))
+            vmr = vmr.reshape(num_channel, num_line)
+
+            if num_line == 1:
+                slope = np.broadcast_to(vmr, (num_channel, num_pixel))
+            else:
+                # the shot noise of a pixel depends on how much of its signal
+                # each spectral line brings, which the measurement does not
+                # say, so the lines are weighed by what a uniform scene
+                # brings from each of them
+                matrix = matrices.forward
+                num_voxel = matrix.shape[1]
+                num_voxel_line = num_voxel // num_line
+                signal = np.empty((num_line, num_channel, num_pixel))
+                for index_line in range(num_line):
+                    indicator = np.zeros(num_voxel)
+                    index = slice(
+                        index_line * num_voxel_line,
+                        (index_line + 1) * num_voxel_line,
+                    )
+                    indicator[index] = 1
+                    signal[index_line] = (matrix @ indicator).reshape(
+                        num_channel, num_pixel
+                    )
+                total = signal.sum(0)
+                weighted = np.einsum("lcp,cl->cp", signal, vmr)
+                lit = total > 0
+                slope = np.divide(
+                    weighted,
+                    total,
+                    out=np.zeros_like(total),
+                    where=lit,
+                )
+                slope = np.where(lit, slope, np.max(slope, initial=0))
 
             # the slope is also the signal of a single photon, which is the
             # smallest signal the shot noise can be estimated from.
             variance = variance_read + slope * np.maximum(data, slope)
 
-        return np.maximum(variance, self.variance_min)
+        variance = np.maximum(variance, self.variance_min)
+
+        # a pixel which the instrument does not model has no part in the
+        # inversion, whatever the images hold there
+        return np.where(where, variance, 0)
 
     def __call__(
         self,
@@ -640,10 +688,14 @@ class ElasticNetInverter(
         Parameters
         ----------
         images
-            The observed images used to calculate the reconstruction.
+            The observed images used to calculate the reconstruction,
+            as a function of their coordinates.
             Must be evaluated on the same position coordinates as
             :attr:`~ctis.instruments.AbstractInstrument.coordinates_sensor`
-            attribute of :attr:`instrument`.
+            attribute of :attr:`instrument`, to within the rounding of
+            double precision.
+            They can have no axes beyond those of the channels and the
+            sensor.
         guess
             The scene from which to start the iteration.
             This only affects how many iterations are needed, not the result,
@@ -653,55 +705,60 @@ class ElasticNetInverter(
         verbose
             Whether to print the merit function at every iteration.
         """
-        torch = _torch()
-
         instrument = self.instrument
 
-        position_images = images.inputs.position
-        position_sensor = instrument.coordinates_sensor.position
-        if not np.all(position_images == position_sensor):
-            raise ValueError(
-                "`images.inputs.position` and `self.coordinates_sensor.position` "
-                "are not equal."
+        # the images are given with their coordinates, which are checked
+        # here, once, and the iteration takes their values alone
+        if not isinstance(images, na.AbstractFunctionArray):
+            raise TypeError(
+                f"The images should be given with their coordinates, as a "
+                f"`FunctionArray`, but they are a `{type(images).__name__}`."
             )
+        outputs = instrument._values_image(images, integrate=True, name="images")
 
-        regridder = self._regridder()
-        device = regridder.device
-        dtype = regridder.dtype
+        matrices = instrument.matrices(dtype=self.dtype, backward=False)
 
-        def _tensor(array: np.ndarray) -> "torch.Tensor":
-            return torch.as_tensor(np.ascontiguousarray(array)).to(
-                device=device,
-                dtype=dtype,
-            )
+        shape_scene = matrices.shape_scene
+        shape_channel = matrices.shape_channel
+        shape_images = matrices.shape_images
 
-        axes_scene = self._axes_scene
-        axes_images = self._axes_images(regridder)
-
-        shape_scene = tuple(regridder.shape_input[ax] for ax in axes_scene)
-        dim_sensor = tuple(range(len(axes_images) - 2, len(axes_images)))
-
-        operator, operator_transpose = self._operator(regridder)
-
-        outputs = images.outputs
-        for ax in outputs.shape:
-            if ax not in axes_images:
+        for ax in na.shape(outputs):
+            if ax not in shape_images:
                 raise ValueError(
                     f"`images` has an axis, {ax!r}, which is not one of the "
-                    f"axes of the instrument, {axes_images}."
+                    f"axes of the instrument, {tuple(shape_images)}."
                 )
-        data = na.nominal(outputs)
-        data = u.Quantity(data.ndarray_aligned(axes_images)).to_value(u.electron)
-        data = np.broadcast_to(
-            data, tuple(regridder.shape_output[ax] for ax in axes_images)
-        )
+
+        unit, factor_unit, energy = self._factor_unit(matrices)
+
+        dtype = np.dtype(self.dtype)
+
+        # the exact transpose of the forward model, which is a view of it
+        matrix = matrices.forward
+        matrix_transpose = matrix.T
+
+        dims_images = tuple(shape_images.values())
+        num_channel = math.prod(shape_channel.values())
+
+        where = np.broadcast_to(matrices.where, dims_images)
+        where = where.reshape(num_channel, -1)
+
+        unit_images = matrices.unit_images
+        data = aligned(na.nominal(outputs), shape=shape_images, unit=unit_images)
+        if data is None:
+            reason = unaligned(na.nominal(outputs), shape_images, unit_images)
+            raise ValueError(f"The array of the images {reason}.")
+        data = np.broadcast_to(data, dims_images).reshape(num_channel, -1)
+        data = np.where(where, data, 0)
+
+        num_voxel = matrix.shape[1]
 
         # the uniform scene which reproduces the total measured signal sets
         # the scale of the problem, so the penalty is dimensionless and the
         # iteration works with numbers of order unity.
-        ones = torch.ones(shape_scene, device=device, dtype=dtype)
-        total_ones = _sum(operator(ones))
-        total_data = float(np.sum(data, dtype=float))
+        ones = np.ones(num_voxel, dtype=dtype)
+        total_ones = _sum(matrix @ ones)
+        total_data = _sum(data)
         if (total_ones > 0) and (total_data > 0):
             scale = total_data / total_ones
         else:
@@ -709,33 +766,30 @@ class ElasticNetInverter(
 
         # from here on the scene is expressed in units of the reference
         # radiance.
-        def forward(scene: "torch.Tensor") -> "torch.Tensor":
-            return operator(scene) * scale
+        def forward(scene: np.ndarray) -> np.ndarray:
+            return (matrix @ scene) * dtype.type(scale)
 
-        def transpose(images: "torch.Tensor") -> "torch.Tensor":
-            return operator_transpose(images) * scale
+        def transpose(images: np.ndarray) -> np.ndarray:
+            return (matrix_transpose @ images) * dtype.type(scale)
 
         variance = self._variance(
-            images=images,
+            outputs=outputs,
+            matrices=matrices,
             data=data,
-            axes=axes_images,
-            scene_uniform=np.full(shape_scene, scale),
+            where=where,
         )
-        variance = np.broadcast_to(variance, data.shape)
         weight = np.divide(
             1,
             variance,
-            out=np.zeros(data.shape),
+            out=np.zeros(variance.shape),
             where=variance > 0,
         )
 
-        d = _tensor(data)
-        w = _tensor(weight)
-        where = w > 0
-        num_sample = max(int(torch.count_nonzero(where).item()), 1)
-        num_sample_channel = torch.count_nonzero(where, dim=dim_sensor).clamp(min=1)
-
-        num_voxel = int(np.prod(shape_scene))
+        d = np.asarray(data, dtype=dtype).reshape(-1)
+        w = np.asarray(weight, dtype=dtype).reshape(-1)
+        weighted = weight > 0
+        num_sample = max(int(np.count_nonzero(weighted)), 1)
+        num_sample_channel = np.maximum(np.count_nonzero(weighted, axis=~0), 1)
 
         alpha = self.alpha
         l1_ratio = self.l1_ratio
@@ -743,16 +797,19 @@ class ElasticNetInverter(
         l2 = alpha * (1 - l1_ratio) / num_voxel
 
         if self.prior is not None:
-            x0 = self._array_scene(regridder, self.prior, self._unit) / scale
-            x0 = _tensor(x0)
+            x0 = self._array_scene(matrices, self.prior, "prior") / dtype.type(scale)
         else:
-            x0 = torch.zeros(shape_scene, device=device, dtype=dtype)
+            x0 = np.zeros(num_voxel, dtype=dtype)
 
         if self.penalty_weights is not None:
-            c = self._array_scene(regridder, self.penalty_weights, None)
+            c = self._array_scene(
+                matrices,
+                self.penalty_weights,
+                "penalty_weights",
+                dimensionless=True,
+            )
             if np.any(c < 0):
                 raise ValueError("`penalty_weights` must be nonnegative.")
-            c = _tensor(c)
         else:
             c = ones
 
@@ -760,55 +817,62 @@ class ElasticNetInverter(
         q = l1 * c - l2 * x0
 
         if guess is not None:
-            x = self._array_scene(regridder, guess, self._unit) / scale
-            x = _tensor(x).clamp(min=0)
+            x = self._array_scene(matrices, guess, "guess") / dtype.type(scale)
+            x = np.maximum(x, 0)
         else:
             # every step of the iteration is driven by the measurement, so
             # starting from the prior leaves it in place wherever the
             # measurement has nothing to say.
-            x = x0.clamp(min=0)
+            x = np.maximum(x0, 0)
 
-        def gradient(image: "torch.Tensor") -> "torch.Tensor":
+        def gradient(image: np.ndarray) -> np.ndarray:
             # the gradient of the first term of the merit function, in terms
             # of the image predicted by the current scene
-            return transpose(w * (image - d)) / num_sample
+            return transpose(w * (image - d)) / dtype.type(num_sample)
 
-        def merit(x: "torch.Tensor", image: "torch.Tensor") -> float:
-            result = _sum(w * torch.square(image - d)) / (2 * num_sample)
+        def merit(x: np.ndarray, image: np.ndarray) -> float:
+            result = _sum(w * np.square(image - d)) / (2 * num_sample)
             result = result + l1 * _sum(c * x)
-            result = result + l2 * _sum(torch.square(x - x0)) / 2
+            result = result + l2 * _sum(np.square(x - x0)) / 2
             return result
 
-        def gap(x: "torch.Tensor", image: "torch.Tensor", f: float) -> float:
+        def gap(x: np.ndarray, image: np.ndarray, f: float) -> tuple[float, float]:
             # an upper bound on the difference between the merit function and
-            # its minimum, found by evaluating the dual of the merit function.
+            # its minimum, found by evaluating the dual of the merit function,
+            # and the sum of the magnitudes of the terms it is the sum of,
+            # which sets the rounding error of the gap itself.
             g = gradient(image)
             if l2 > 0:
                 v = -(g + q)
-                result = l2 * torch.square(x) / 2 - x * v
-                result = result + torch.square(v.clamp(min=0)) / (2 * l2)
-                return _sum(result)
+                primal = l2 * np.square(x) / 2
+                cross = -x * v
+                dual = np.square(np.maximum(v, 0)) / (2 * l2)
+                result = _sum(primal + cross + dual)
+                magnitude = _sum(primal + np.abs(cross) + dual)
+                return result, magnitude
             # without the l2 penalty the dual is constrained, and the residual
             # must be scaled until it is feasible.
             negative = g < 0
-            if torch.any(negative):
-                ratio = torch.where(negative, q / -g, torch.ones_like(g))
-                factor = min(1.0, ratio.min().item())
+            if np.any(negative):
+                ratio = np.divide(q, -g, out=np.ones_like(g), where=negative)
+                factor = min(1.0, float(ratio.min()))
             else:
                 factor = 1.0
             residual = image - d
-            dual = -factor * factor * _sum(w * torch.square(residual)) / 2
-            dual = dual - factor * _sum(w * residual * d)
-            return f - dual / num_sample
+            square = factor * factor * _sum(w * np.square(residual)) / 2
+            product = w * residual * d
+            dual = -square - factor * _sum(product)
+            magnitude = f + (square + factor * _sum(np.abs(product))) / num_sample
+            return f - dual / num_sample, magnitude
 
         # Since the forward model has no negative elements, the first term of
         # the merit function is bounded from above by a paraboloid which is
         # separable in the voxels, with these curvatures. Each voxel then
         # takes a step of its own size, which is much faster than a single
         # step size when the weights of the pixels span orders of magnitude.
-        curvature = transpose(w * forward(ones)) / num_sample
+        curvature = transpose(w * forward(ones)) / dtype.type(num_sample)
 
-        tolerance = 10 * torch.finfo(dtype).eps
+        tolerance = 10 * np.finfo(dtype).eps
 
         image = forward(x)
         f = merit(x, image)
@@ -831,24 +895,41 @@ class ElasticNetInverter(
 
         for i in range(self.num_iteration):
 
-            residual = d - image
-            chi2_i = (w * torch.square(residual)).sum(dim_sensor) / num_sample_channel
-            chi2.append(chi2_i.cpu().numpy())
-            correlation.append(_pearsonr(image, residual, dim_sensor).cpu().numpy())
+            residual = (d - image).reshape(num_channel, -1)
+            chi2_i = (w.reshape(num_channel, -1) * np.square(residual)).sum(
+                axis=~0,
+                dtype=np.float64,
+            )
+            chi2.append(chi2_i / num_sample_channel)
+            correlation.append(
+                _pearsonr(image.reshape(num_channel, -1), residual, where)
+            )
             objective.append(f)
 
             if self.intermediate:
-                solutions.append(x.cpu().numpy() * scale)
+                solutions.append(x * dtype.type(scale))
 
             if verbose:  # pragma: nocover
                 print(f"{i=}, merit={f}, chi2={chi2[~0].mean()}, {momentum=}")
 
             if (i % self.num_iteration_check == 0) and (i > 0):
-                gap_relative = gap(x, image, f) / max(f, np.finfo(float).tiny)
+                value_gap, magnitude_gap = gap(x, image, f)
+                rounding_gap = tolerance * magnitude_gap
+                gap_relative = value_gap / max(f, np.finfo(float).tiny)
                 if gap_relative <= self.threshold_convergence:
                     message = (
                         f"The relative duality gap is {gap_relative:.3g}, less "
                         f"than {self.threshold_convergence}."
+                    )
+                    success = True
+                elif value_gap <= rounding_gap:
+                    # a merit function which is as small as rounding allows,
+                    # as it is if the measurement is fit to within rounding,
+                    # has a gap which is rounding error alone, which no
+                    # iteration can make smaller.
+                    message = (
+                        f"The duality gap, {value_gap:.3g}, is within the "
+                        f"rounding error of its computation, {rounding_gap:.3g}."
                     )
                     success = True
                 elif (l2 == 0) and (f_check - f) <= self.threshold_convergence * f:
@@ -867,7 +948,7 @@ class ElasticNetInverter(
                     break
 
             momentum_new = (1 + np.sqrt(1 + 4 * momentum * momentum)) / 2
-            beta = (momentum - 1) / momentum_new
+            beta = dtype.type((momentum - 1) / momentum_new)
 
             # extrapolate the scene, and the image by linearity
             z = x + beta * (x - x_old)
@@ -876,8 +957,8 @@ class ElasticNetInverter(
             # minimize the paraboloid plus the penalty, which has a closed
             # form in every voxel
             x_new = curvature * z - (gradient(image_z) + q)
-            x_new = x_new / (curvature + l2).clamp(min=1e-30)
-            x_new = x_new.clamp(min=0)
+            x_new = x_new / np.maximum(curvature + l2, 1e-30)
+            x_new = np.maximum(x_new, 0).astype(dtype, copy=False)
             image_new = forward(x_new)
             f_new = merit(x_new, image_new)
 
@@ -903,32 +984,41 @@ class ElasticNetInverter(
         else:
             warnings.warn(message)
 
-        solution = x.cpu().numpy() * scale
+        solution = x * dtype.type(scale)
 
         if self.intermediate:
             solutions = np.stack(solutions[:num_iteration])
         else:
             solutions = solution[np.newaxis]
 
+        # the solutions in the unit asked for
+        if energy is not None:
+            solutions = solutions * energy
+        solutions = (solutions * dtype.type(factor_unit)).astype(dtype, copy=False)
+
+        dims_scene = tuple(shape_scene.values())
+        solutions = solutions.reshape((len(solutions),) + dims_scene)
+
         axis_iteration = self.axis_iteration
 
         solutions = na.FunctionArray(
             inputs=instrument.coordinates_scene,
             outputs=na.ScalarArray(
-                ndarray=solutions << self._unit,
-                axes=(axis_iteration, *axes_scene),
+                ndarray=solutions << unit,
+                axes=(axis_iteration, *shape_scene),
             ),
         )
 
-        axes_channel = axes_images[: len(axes_images) - 2]
+        dims_merit = (num_iteration,) + tuple(shape_channel.values())
+        axes_merit = (axis_iteration, *shape_channel)
 
         mean_chi_squared = na.ScalarArray(
-            ndarray=np.stack(chi2[:num_iteration]),
-            axes=(axis_iteration, *axes_channel),
+            ndarray=np.stack(chi2[:num_iteration]).reshape(dims_merit),
+            axes=axes_merit,
         )
         correlation_residual = na.ScalarArray(
-            ndarray=np.stack(correlation[:num_iteration]),
-            axes=(axis_iteration, *axes_channel),
+            ndarray=np.stack(correlation[:num_iteration]).reshape(dims_merit),
+            axes=axes_merit,
         )
         objective = na.ScalarArray(
             ndarray=np.array(objective[:num_iteration]),
@@ -946,7 +1036,7 @@ class ElasticNetInverter(
             correlation_residual=correlation_residual,
             objective=objective,
             duality_gap=gap_relative,
-            scale=scale << self._unit,
+            scale=scale << matrices.unit_scene,
         )
 
 
