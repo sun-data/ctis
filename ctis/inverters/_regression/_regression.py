@@ -916,20 +916,20 @@ class ElasticNetInverter(
                 value_gap, magnitude_gap = gap(x, image, f)
                 rounding_gap = tolerance * magnitude_gap
                 gap_relative = value_gap / max(f, np.finfo(float).tiny)
-                if gap_relative <= self.threshold_convergence:
-                    message = (
-                        f"The relative duality gap is {gap_relative:.3g}, less "
-                        f"than {self.threshold_convergence}."
-                    )
-                    success = True
-                elif value_gap <= rounding_gap:
+                if abs(value_gap) <= rounding_gap:
                     # a merit function which is as small as rounding allows,
                     # as it is if the measurement is fit to within rounding,
-                    # has a gap which is rounding error alone, which no
-                    # iteration can make smaller.
+                    # has a gap which is rounding error alone, of either
+                    # sign, which no iteration can make smaller.
                     message = (
                         f"The duality gap, {value_gap:.3g}, is within the "
                         f"rounding error of its computation, {rounding_gap:.3g}."
+                    )
+                    success = True
+                elif gap_relative <= self.threshold_convergence:
+                    message = (
+                        f"The relative duality gap is {gap_relative:.3g}, less "
+                        f"than {self.threshold_convergence}."
                     )
                     success = True
                 elif (l2 == 0) and (f_check - f) <= self.threshold_convergence * f:
