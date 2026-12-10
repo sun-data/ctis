@@ -1,7 +1,7 @@
 CPU and CUDA MART Roadmap
 =========================
 
-*As of 2026-12-03.*
+*As of 2026-12-08.*
 
 Every numerical piece of a fast MART now exists,
 and ``regridding.Regridder`` joins most of them:
@@ -26,6 +26,9 @@ which an 80 GB GPU holds and the 24 GB one of the workstation does not,
 but which fits well within the 128 GB of its host,
 so the host is where the product can be made and checked today.
 The charge diffusion of the sensor, applied beside the matrix, follows with optika 4.0.
+The same matrices can also be exported, for collaborators whose codes are not ctis,
+as :mod:`scipy` arrays in an HDF5 file;
+see :doc:`../formats/instrument-matrices`.
 
 Frame 15 of the flight has now been inverted on the host at production,
 with the spectral lines of the model of tempest untied, in 11 minutes.
@@ -116,6 +119,14 @@ Where things stand
         elsewhere the images are zero, the backprojection takes nothing,
         and MART leaves the pixels out of its merit,
         on the matrices and on the reference path alike
+    * - Matrices for other codes, ``matrices()``
+      - ctis ``feature/export``, for `ctis #26 <https://github.com/sun-data/ctis/issues/26>`__
+      - Unmerged
+      - Nothing to the loop itself:
+        the matrices it iterates on, with the factors around them folded in,
+        as :mod:`scipy` arrays with the noise model and the grids of the instrument,
+        saved to an HDF5 file which codes without ctis can read.
+        Read from the operators, so it follows every milestone which changes them
     * - ``torch`` ``Regridder``
       - ctis ``feature/parametric-inverter``, ``feature/elastic-net-inverter``
       - Unmerged
@@ -562,6 +573,29 @@ which every gate compares against.
   so the image is that of the per-wavelength model of :mod:`optika` to rounding,
   and its variance to about 0.1%.
   At production this costs about 0.5 GB of row pointers and 0.25 GB of intermediate images.
+- **Matrices for other codes, read from the same operators.**
+  :meth:`~ctis.instruments.AbstractLinearInstrument.matrices` assembles nothing of its own:
+  it reads the operators which MART iterates on,
+  and rewrites them in the form a code without ctis can use,
+  :class:`~ctis.instruments.InstrumentMatrices`, which it saves to an HDF5 file.
+  So it follows every milestone which changes the operators,
+  and its tests hold its images and backprojection to the reference path, as M5 and M7 are held.
+  The form differs from that of the operators in four ways, each for the reader of the file.
+  The forward matrix takes one scene, shared by the channels,
+  so its transpose is the exact adjoint of the model, which gradient methods need.
+  It sums the spectral lines into the images, each with its gain,
+  so an image is one product;
+  the variance then needs the columns of each line apart, a product for each line,
+  where the operators need one.
+  The pixels left out of the model are removed from both matrices,
+  where the operators mask them around the matrices,
+  so a file needs no mask, and holds the model of one choice of pixels.
+  And the factors of the backprojection are folded into its values,
+  so it gives the backprojection of the instrument in its own units,
+  where the operators give it up to a factor which cancels in MART.
+  The backprojection is still the conservative one; a file can leave it out.
+  Two things it cannot follow on its own, a blur applied beside the matrix and the size of ESIS,
+  are in `Risks and open questions`_.
 - **Not chosen: a single-launch scatter, or a second matrix of transposed weights.**
   The scatter would remove the launch overhead but stay nondeterministic;
   CSR removes both.
@@ -1275,6 +1309,10 @@ The rest are questions to settle before the milestone that needs them.
   whenever the instrument provides its matrices,
   and the reference path serves the instruments which cannot, and the tests.
   The ``device`` option is still to come.
+  The export of the matrices runs on the host, with :mod:`numpy` and :mod:`scipy`,
+  so once the matrices can live on a GPU it copies them to the host first,
+  and notes in the file where they were built,
+  since those built on a GPU differ slightly from those built on the host.
 - **The width of a batch of frames (M8).**
   :class:`~ctis.inverters.MartInverter` solves every frame of the images it is given at once.
   At production four frames fit in the host, not thirty,
@@ -1286,6 +1324,9 @@ The rest are questions to settle before the milestone that needs them.
   and a run builds every block twice in about 5 minutes on the host,
   with nothing to store or invalidate.
   See `Regenerate or cache`_.
+  A file of exported matrices is not a cache:
+  nothing in ctis reads one back into an inversion,
+  and the file is for codes which are not ctis.
 - **Sorting for CSR (resolved).**
   The ``Regridder`` sorts one block of weights at a time
   and places it at the cursors of its rows,
@@ -1342,6 +1383,10 @@ The rest are questions to settle before the milestone that needs them.
   as tempest does, from totals found in the first pass.
   The loop over lines stays on the esis side,
   so regridding knows nothing of ESIS.
+  The export of the matrices follows the tied model as long as its operators keep their layout:
+  rows for each channel and line, and columns for the scene of each channel.
+  The tests of the export run on every instrument whose tests subclass those of a linear instrument,
+  so a tied instrument whose operators break that layout fails them.
 - **GPU-built weights differ slightly (M4, M5, M7, M8).**
   The GPU clipping keeps a few tiny overlaps the CPU build drops,
   under 1e-12 in the device tests of regridding.
@@ -1399,6 +1444,28 @@ The rest are questions to settle before the milestone that needs them.
   and M9 adds it and checks the science.
   optika 4.0 waits on a stack of four open pull requests, #244, #251, #255 and #256,
   the last three drafts, and none has changed since 2026-10-22.
+- **Blurs beside the matrix are not in the export (M9).**
+  From M9 the forward model is the matrix followed by the blur of the sensor,
+  which the matrix does not hold.
+  The export reads the matrices and the factors around them, and nothing else,
+  so it would leave the blur out without a word.
+  M9 therefore either makes ``matrices()`` refuse an instrument with such a blur,
+  or writes its kernels to the file, with the step which applies them,
+  as version 2 of its format.
+  An optical PSF applied the same way needs the same.
+- **Exporting at ESIS scale.**
+  The export folds the matrices with several arrays of 64-bit integers for each entry,
+  tens of bytes an entry,
+  which at production, 2.2 billion entries a direction,
+  the host does not have beside the 41.6 GB of the matrices.
+  A file at production would hold about 40 GB in float32 before compression,
+  too much for a release on GitHub and close to the limit of a record on Zenodo.
+  And :mod:`scipy` keeps the column indices of a matrix of more than :math:`2^{31}` entries
+  in 64 bits, as cuSPARSE does,
+  so a collaborator who loads it needs 8.8 GB more for each direction.
+  Folding and writing one channel at a time, each into a group of its own,
+  would bound the memory and let a collaborator read one channel.
+  It waits until a collaborator needs ESIS at production.
 - **Host time per GPU call (M5).**
   Each ``Regridder`` call spends about 0.2 ms on the host,
   in the launch of ``numba``, its array wrappers and the layout in ``torch``.
@@ -1454,3 +1521,7 @@ The rest are questions to settle before the milestone that needs them.
   M8 normalizes the channels too,
   and needs a decision on whether to fit a gain for each channel and window,
   which would correct the ratios between the lines as well.
+  A normalization of each frame corrects the data, not the instrument,
+  so exported matrices do not hold it,
+  and a collaborator who inverts the frames of ESIS needs it described beside them;
+  a gain fitted into the instrument would be in the matrices.

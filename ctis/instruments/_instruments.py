@@ -2,6 +2,7 @@ import numpy as np
 from typing import Any, Callable, ClassVar
 import abc
 import math
+import datetime
 import functools
 import dataclasses
 import astropy.units as u
@@ -19,6 +20,13 @@ from ._operators import (
     unaligned,
     unit_weights,
     vertices,
+)
+from ._matrices import (
+    InstrumentMatrices,
+    fold_backward,
+    fold_forward,
+    package_version,
+    transposed,
 )
 
 __all__ = [
@@ -1763,6 +1771,302 @@ class AbstractLinearInstrument(
         result = result.reshape(result.shape[:~0] + tuple(shape_frames.values()))
 
         return na.ScalarArray(result, axes=(*axes, *shape_frames))
+
+    def matrices(
+        self,
+        dtype: type = np.float64,
+        backward: bool = True,
+        axes_scene: None | tuple[str, ...] = None,
+        axes_sensor: None | tuple[str, str] = None,
+    ) -> InstrumentMatrices:
+        """
+        This instrument as a pair of sparse matrices, with its noise model
+        and its grids, for codes other than :mod:`ctis` to use.
+
+        The matrices are those which the inverters iterate on, with the
+        factors around them folded into their entries, as :mod:`scipy`
+        arrays in compressed sparse row form, see
+        :class:`~ctis.instruments.InstrumentMatrices`.
+        Their images are those of :meth:`image` for a scene which is nowhere
+        negative, and their backprojection is that of :meth:`backproject`.
+        :meth:`~ctis.instruments.InstrumentMatrices.save` saves them to a
+        file which any language with a library for HDF5 can read.
+
+        A scene and the images are flattened in row-major order, the last
+        axis varying fastest.
+        The axes of the channels come first in the images, in the order of
+        :attr:`axis_channel`, and the axis of the spectral lines first in a
+        scene, so that the images of each channel, and the voxels of each
+        line, are contiguous.
+        `axes_sensor` and `axes_scene` give the order of the axes after
+        them, for code which flattens its own arrays in another order.
+
+        If nothing has assembled the matrices of this instrument in `dtype`
+        yet, this does, as an inversion would, and they are kept for the
+        next one, in place of any kept in the other precision.
+
+        Parameters
+        ----------
+        dtype
+            The precision of the entries of the matrices,
+            :obj:`numpy.float64` or :obj:`numpy.float32`.
+        backward
+            Whether to include the matrix of the backprojection, which has
+            as many entries as that of the forward model.
+            An inversion which only needs the forward model and its exact
+            transpose, such as one by gradient descent, can leave it out.
+        axes_scene
+            The order of the axes of a scene after the axis of its spectral
+            lines, if it has several: :attr:`axis_wavelength` and the two
+            axes of :attr:`axis_scene_xy`, each once, in any order.
+            It orders the columns of the forward matrix, and the rows of the
+            backprojection after the axes of the channels.
+            If :obj:`None`, they are in that order.
+        axes_sensor
+            The order of the axes of the images after those of the channels:
+            the two axes of :attr:`axis_sensor_xy`, in either order.
+            It orders the rows of the forward matrix and the columns of the
+            backprojection.
+            If :obj:`None`, they are in the order of :attr:`axis_sensor_xy`.
+
+        Raises
+        ------
+        ValueError
+            If `axes_scene` or `axes_sensor` does not hold each of the axes
+            it orders once.
+        ValueError
+            If this instrument cannot be expressed as a pair of sparse
+            matrices.
+
+        Examples
+        --------
+
+        Express a small ideal instrument as a pair of :mod:`scipy` sparse
+        matrices.
+
+        .. jupyter-execute::
+
+            import numpy as np
+            import scipy.io
+            import scipy.sparse
+            import astropy.units as u
+            import named_arrays as na
+            import ctis
+
+            # Define a small ideal instrument with two channels.
+            wavelength_rest = 171 * u.AA
+            velocity = na.linspace(-100, 100, axis="wavelength", num=5) * u.km / u.s
+            coordinates_scene = na.DopplerPositionalVectorArray.from_velocity(
+                velocity=velocity,
+                wavelength_rest=wavelength_rest,
+                position=na.Cartesian2dVectorLinearSpace(
+                    start=-8 * u.arcsec,
+                    stop=8 * u.arcsec,
+                    axis=na.Cartesian2dVectorArray("scene_x", "scene_y"),
+                    num=17,
+                ),
+            )
+            coordinates_sensor = na.DopplerPositionalVectorArray.from_velocity(
+                velocity=velocity,
+                wavelength_rest=wavelength_rest,
+                position=na.Cartesian2dVectorArray(
+                    x=na.arange(0, 25, axis="sensor_x") * u.pix,
+                    y=na.arange(0, 17, axis="sensor_y") * u.pix,
+                ),
+            )
+            angle = na.linspace(0, 180, axis="channel", num=2, endpoint=False) * u.deg
+            instrument = ctis.instruments.IdealInstrument(
+                area_effective=1 * u.cm**2,
+                timedelta_exposure=1 * u.s,
+                plate_scale=1 * u.arcsec / u.pix,
+                dispersion=50 * u.mAA / u.pix,
+                angle=angle,
+                wavelength_ref=wavelength_rest,
+                position_ref=na.Cartesian2dVectorArray(12, 8) * u.pix,
+                coordinates_scene=coordinates_scene,
+                coordinates_sensor=coordinates_sensor,
+                channel=angle,
+                axis_channel="channel",
+                axis_wavelength="wavelength",
+                axis_scene_xy=("scene_x", "scene_y"),
+                axis_sensor_xy=("sensor_x", "sensor_y"),
+            )
+
+            # Express the instrument as a pair of sparse matrices.
+            matrices = instrument.matrices()
+
+            # The matrix of the forward model is a scipy sparse array.
+            matrices.forward
+
+        Flatten a scene into a vector, in the unit of the scene of the
+        matrices and with its axes in the order of
+        :attr:`~ctis.instruments.InstrumentMatrices.shape_scene`, and image it
+        with the matrix of the forward model.
+        These are the images which :meth:`image` computes, flattened, to
+        within rounding.
+
+        .. jupyter-execute::
+
+            scene = ctis.scenes.gaussians(instrument.coordinates_scene)
+
+            x = scene.outputs.ndarray_aligned(tuple(matrices.shape_scene))
+            x = x.to_value(matrices.unit_scene).reshape(-1)
+
+            y = matrices.forward @ x
+
+            images = instrument.image(scene, noise=False)
+            images = images.outputs.ndarray_aligned(tuple(matrices.shape_images))
+            images = images.to_value(matrices.unit_images).reshape(-1)
+
+            np.abs(y - images).max() / images.max()
+
+        Code which flattens its arrays with :math:`x` varying fastest, as
+        IDL and MATLAB flatten an array indexed ``[x, y, wavelength]``,
+        gives the axes in the reverse of that order.
+
+        .. jupyter-execute::
+
+            matrices_yx = instrument.matrices(
+                axes_scene=("wavelength", "scene_y", "scene_x"),
+                axes_sensor=("sensor_y", "sensor_x"),
+            )
+
+            x = scene.outputs.ndarray_aligned(tuple(matrices_yx.shape_scene))
+            x = x.to_value(matrices_yx.unit_scene).reshape(-1)
+
+            y = matrices_yx.forward @ x
+
+            images = instrument.image(scene, noise=False)
+            images = images.outputs.ndarray_aligned(tuple(matrices_yx.shape_images))
+            images = images.to_value(matrices_yx.unit_images).reshape(-1)
+
+            np.abs(y - images).max() / images.max()
+
+        Save each matrix to a file of :mod:`scipy`'s own, which
+        :func:`scipy.sparse.load_npz` reads back.
+        Such a file holds the matrix alone, without the noise model, the grids
+        or the units.
+
+        .. jupyter-execute::
+
+            scipy.sparse.save_npz("forward.npz", matrices.forward)
+            scipy.sparse.save_npz("backward.npz", matrices.backward)
+
+            scipy.sparse.load_npz("forward.npz")
+
+        Save both matrices to a MATLAB file with :func:`scipy.io.savemat`,
+        which MATLAB loads as sparse matrices.
+        The version of the format which it writes holds no variable larger than
+        2 GB.
+
+        .. jupyter-execute::
+
+            scipy.io.savemat(
+                "instrument.mat",
+                dict(A=matrices.forward, B=matrices.backward),
+            )
+
+        To keep the noise model, the grids and the units with the matrices,
+        save them all to one HDF5 file with
+        :meth:`~ctis.instruments.InstrumentMatrices.save`, which
+        :doc:`/formats/instrument-matrices` describes, and which
+        :doc:`/tutorials/export` reads with :mod:`h5py` and :mod:`scipy`
+        alone.
+
+        .. jupyter-execute::
+
+            matrices.save("instrument.h5")
+
+        .. jupyter-execute::
+            :hide-code:
+            :hide-output:
+
+            import pathlib
+
+            for path in ["forward.npz", "backward.npz", "instrument.mat", "instrument.h5"]:
+                pathlib.Path(path).unlink()
+        """
+        # the order of the axes is checked before anything is assembled
+        axes_scene_default = (self.axis_wavelength, *self.axis_scene_xy)
+        axes_sensor_default = tuple(self.axis_sensor_xy)
+        if axes_scene is None:
+            axes_scene = axes_scene_default
+        if axes_sensor is None:
+            axes_sensor = axes_sensor_default
+        for name, axes, axes_default in (
+            ("axes_scene", axes_scene, axes_scene_default),
+            ("axes_sensor", axes_sensor, axes_sensor_default),
+        ):
+            if isinstance(axes, str) or sorted(axes) != sorted(axes_default):
+                raise ValueError(
+                    f"`{name}` should hold each of the axes {axes_default} once, "
+                    f"in any order, but it is {axes!r}."
+                )
+        axes_scene = tuple(axes_scene)
+        axes_sensor = tuple(axes_sensor)
+
+        operators = self._operators(dtype)
+        if operators is None:
+            reason = self._operators_reason(dtype)
+            raise ValueError(
+                f"This instrument cannot be expressed as a pair of sparse "
+                f"matrices: {reason}."
+            )
+
+        # the axes of the channels and of the lines stay first
+        shape_channel = operators.shape_channel
+        shape_scene = operators.shape_scene
+        shape_images = operators.shape_images
+        axes_scene = tuple(operators.shape_line) + axes_scene
+        axes_images = tuple(shape_channel) + axes_sensor
+
+        # copies of the factors of the operators, which are kept for the
+        # inverters, so that changing the matrices in place leaves them be,
+        # with their axes in the order of the matrices, and the pixels which
+        # the instrument models, for every pixel if it models them all
+        where = operators.where
+        if where is None:
+            where = np.ones((1,) * len(shape_images), dtype=bool)
+        where = transposed(where, shape_images, axes_images)
+
+        variance_read = operators.variance_read
+        variance_read = transposed(variance_read, shape_images, axes_images)
+
+        energy = operators.energy
+        if energy is not None:
+            energy = transposed(energy[..., 0], shape_scene, axes_scene)
+
+        # what the matrices were computed from, which is saved with them
+        created = datetime.datetime.now(datetime.timezone.utc)
+        metadata = dict(
+            instrument=f"{type(self).__module__}.{type(self).__qualname__}",
+            created=created.isoformat(timespec="seconds"),
+        )
+        for package in ("ctis", "named-arrays", "optika", "regridding"):
+            metadata[package] = package_version(package)
+
+        matrix_backward = None
+        if backward:
+            matrix_backward = fold_backward(operators, axes_scene, axes_sensor)
+
+        return InstrumentMatrices(
+            forward=fold_forward(operators, axes_scene, axes_sensor),
+            backward=matrix_backward,
+            vmr=operators.vmr.copy(),
+            variance_read=variance_read,
+            where=where,
+            shape_channel=dict(shape_channel),
+            shape_scene={ax: shape_scene[ax] for ax in axes_scene},
+            shape_sensor={ax: operators.shape_sensor[ax] for ax in axes_sensor},
+            unit_scene=operators.unit_scene,
+            unit_images=operators.unit_images,
+            coordinates_scene=self.coordinates_scene.spectral_positional,
+            position_sensor=self.coordinates_sensor.position,
+            channel=self.channel,
+            shape_line=dict(operators.shape_line),
+            energy=energy,
+            metadata=metadata,
+        )
 
 
 @dataclasses.dataclass
