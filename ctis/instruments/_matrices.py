@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 import os
 import json
 import math
-import tempfile
+import uuid
 import dataclasses
 import importlib.metadata
 import numpy as np
@@ -936,6 +936,10 @@ class InstrumentMatrices:
         The file is written beside `path` under another name, and moved to
         `path` once it is whole, so a save which fails leaves any file
         which was at `path` as it was.
+        It gets the permissions of any new file, whatever those of a file
+        it replaces were.
+        If `path` is a symbolic link, the file which it links to is replaced,
+        and the link is kept.
 
         Parameters
         ----------
@@ -977,13 +981,13 @@ class InstrumentMatrices:
             for key, (a, axes) in named.items()
         }
 
-        path = os.fspath(path)
-        handle, temporary = tempfile.mkstemp(
-            suffix=".tmp",
-            prefix=f"{os.path.basename(path)}.",
-            dir=os.path.dirname(os.path.abspath(path)),
-        )
-        os.close(handle)
+        # through a link, the file it links to is replaced, beside itself
+        path = os.path.realpath(path)
+        directory, name = os.path.split(path)
+
+        # h5py makes the file, and not tempfile, which would make it
+        # readable by its owner alone
+        temporary = os.path.join(directory, f".{name}.{uuid.uuid4().hex}.tmp")
         try:
             self._write_file(
                 path=temporary,
@@ -993,7 +997,8 @@ class InstrumentMatrices:
             )
             os.replace(temporary, path)
         except BaseException:
-            os.remove(temporary)
+            if os.path.exists(temporary):
+                os.remove(temporary)
             raise
 
     def _write_file(
@@ -1024,7 +1029,7 @@ class InstrumentMatrices:
         shape_scene = self.shape_scene
         shape_sensor = self.shape_sensor
 
-        with h5py.File(path, "w") as file:
+        with h5py.File(path, "w-") as file:
             attrs = file.attrs
             attrs["format"] = self.format
             attrs["format_version"] = self.format_version

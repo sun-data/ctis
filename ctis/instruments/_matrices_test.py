@@ -1,4 +1,5 @@
 from typing import Any
+import stat
 import pathlib
 import dataclasses
 import pytest
@@ -255,6 +256,65 @@ def test_save_replaces_whole(
 
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == contents
+
+
+def test_save_missing_directory(tmp_path: pathlib.Path) -> None:
+    """
+    A save into a directory which does not exist fails, and leaves no file
+    behind.
+    """
+    result = _matrices_small()
+
+    with pytest.raises(OSError):
+        result.save(tmp_path / "missing" / "instrument.h5")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_permissions(tmp_path: pathlib.Path) -> None:
+    """
+    A saved file gets the permissions of any new file, both when it is new
+    and when it replaces another, so it can be read by whoever can read a
+    new file.
+    """
+    result = _matrices_small()
+
+    plain = tmp_path / "plain"
+    plain.touch()
+    mode = stat.S_IMODE(plain.stat().st_mode)
+
+    path = tmp_path / "instrument.h5"
+    for _ in range(2):
+        result.save(path)
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def test_save_symlink(tmp_path: pathlib.Path) -> None:
+    """
+    A save through a symbolic link replaces the file which it links to, and
+    keeps the link.
+    """
+    result = _matrices_small()
+
+    directory = tmp_path / "release"
+    directory.mkdir()
+    target = directory / "instrument.h5"
+    target.write_bytes(b"an older file")
+
+    link = tmp_path / "instrument.h5"
+    try:
+        link.symlink_to(target)
+    except OSError:  # pragma: no cover
+        pytest.skip("this account cannot make symbolic links")
+
+    result.save(link)
+
+    assert link.is_symlink()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["instrument.h5", "release"]
+    assert list(directory.iterdir()) == [target]
+
+    loaded = ctis.instruments.InstrumentMatrices.load(target)
+    assert (loaded.forward != result.forward).nnz == 0
 
 
 def test_save_units(tmp_path: pathlib.Path) -> None:
