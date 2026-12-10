@@ -1,14 +1,14 @@
 import warnings
+import dataclasses
 import pytest
 import numpy as np
 import scipy.optimize
 import astropy.units as u
+import astropy.constants
 import named_arrays as na
 import ctis
+from ctis.instruments._instruments_test import _instrument_optika
 from .._iterative._iterative_test import AbstractTestAbstractIterativeInverter
-
-torch = pytest.importorskip("torch")
-
 
 wavelength_rest = 630 * u.AA
 
@@ -20,6 +20,7 @@ def _instrument(
     num_channel: int,
     dispersion: u.Quantity,
 ) -> ctis.instruments.IdealInstrument:
+    """An ideal instrument of the given size."""
     velocity = na.linspace(-200, 200, axis="wavelength", num=num_velocity + 1)
     velocity = velocity * u.km / u.s
     coordinates_scene = na.DopplerPositionalVectorArray.from_velocity(
@@ -86,15 +87,15 @@ images_noisy = images.replace(
 
 unit = ctis.inverters.ElasticNetInverter(instrument=instrument).unit_scene
 
+#: the radiance per steradian, in which the brightness of the random scenes
+#: below is given
+factor_steradian = (u.erg / (u.cm**2 * u.sr * u.s * u.AA)).to(unit)
+
 prior = scene.outputs.mean(("scene_x", "scene_y"))
 penalty_weights = na.ScalarArray(
     ndarray=1 + np.arange(16 * 16).reshape(16, 16) / 100,
     axes=("scene_x", "scene_y"),
 )
-
-devices = ["cpu"]
-if torch.cuda.is_available():  # pragma: nocover
-    devices.append("cuda")
 
 
 class AbstractTestAbstractRegressionInverter(
@@ -113,37 +114,32 @@ class AbstractTestAbstractRegressionInverter(
     argvalues=[
         ctis.inverters.ElasticNetInverter(
             instrument=instrument,
-            device=device,
-        )
-        for device in devices
-    ]
-    + [
+        ),
+        ctis.inverters.ElasticNetInverter(
+            instrument=instrument,
+            dtype=np.float32,
+        ),
         ctis.inverters.ElasticNetInverter(
             instrument=instrument,
             alpha=1e-3,
             l1_ratio=0.2,
             prior=prior,
             penalty_weights=penalty_weights,
-            device="cpu",
         ),
         ctis.inverters.ElasticNetInverter(
             instrument=instrument,
             num_iteration=25,
             intermediate=True,
-            device="cpu",
         ),
         ctis.inverters.ElasticNetInverter(
             instrument=instrument,
             alpha=0,
-            device="cpu",
         ),
         ctis.inverters.RidgeInverter(
             instrument=instrument,
-            device="cpu",
         ),
         ctis.inverters.LassoInverter(
             instrument=instrument,
-            device="cpu",
         ),
     ],
 )
@@ -172,6 +168,7 @@ class TestElasticNetInverter(
         solution = result.solution.outputs
         assert np.all(solution >= 0)
         assert solution.unit.is_equivalent(a.unit_scene)
+        assert solution.ndarray.dtype == a.dtype
 
         assert result.solutions.outputs.shape[axis_iteration] == (
             result.num_iteration if a.intermediate else 1
@@ -200,44 +197,45 @@ instrument_small = _instrument(
 )
 
 
-def _problem_small():
+def _problem_small() -> tuple[
+    na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
+    na.ScalarArray,
+    np.ndarray,
+    tuple[int, ...],
+]:
     """
     A random sparse scene observed by the small instrument,
-    and the forward model as a dense matrix.
+    the standard deviation of its noise, the forward model as a dense matrix,
+    and the shape of the scene.
     """
-    inverter = ctis.inverters.ElasticNetInverter(
-        instrument=instrument_small,
-        device="cpu",
-        dtype=torch.float64,
-    )
-    regridder = inverter._regridder()
-    forward, transpose = inverter._operator(regridder)
+    matrices = instrument_small.matrices(backward=False)
 
-    shape = tuple(regridder.shape_input[ax] for ax in axes_scene)
-    num = int(np.prod(shape))
+    shape = tuple(matrices.shape_scene.values())
+    shape_images = tuple(matrices.shape_images.values())
 
     rng = np.random.default_rng(1)
-    truth = np.where(rng.random(shape) < 0.3, rng.random(shape), 0) * 3e3
+    truth = np.where(rng.random(shape) < 0.3, rng.random(shape), 0)
+    truth = truth * 3e3 * factor_steradian
 
-    image = forward(torch.as_tensor(truth)).numpy()
+    matrix = matrices.forward.toarray()
+
+    image = matrix @ truth.ravel()
     data = rng.poisson(image).astype(float)
     sigma = np.sqrt(np.maximum(data, 1) + np.square(4.0))
 
-    matrix = np.stack(
-        arrays=[
-            forward(torch.as_tensor(np.eye(num)[j].reshape(shape))).numpy().ravel()
-            for j in range(num)
-        ],
-        axis=1,
-    )
-
     images = na.FunctionArray(
         inputs=instrument_small.coordinates_sensor,
-        outputs=na.ScalarArray(data << u.electron, axes=axes_images),
+        outputs=na.ScalarArray(
+            ndarray=data.reshape(shape_images) << u.electron,
+            axes=tuple(matrices.shape_images),
+        ),
     )
-    uncertainty = na.ScalarArray(sigma << u.electron, axes=axes_images)
+    uncertainty = na.ScalarArray(
+        ndarray=sigma.reshape(shape_images) << u.electron,
+        axes=tuple(matrices.shape_images),
+    )
 
-    return images, uncertainty, matrix, shape, forward, transpose
+    return images, uncertainty, matrix, shape
 
 
 @pytest.mark.parametrize(
@@ -261,11 +259,11 @@ def test__call__nnls(
     matrix, and the :math:`\ell_1` penalty shifts the prior of those rows.
     The reconstruction must match an independent solution of that problem.
     """
-    images, uncertainty, matrix, shape, _, _ = _problem_small()
+    images, uncertainty, matrix, shape = _problem_small()
     num_sample, num_voxel = matrix.shape
 
     rng = np.random.default_rng(2)
-    x0 = rng.random(shape) * 2e3 if has_prior else np.zeros(shape)
+    x0 = rng.random(shape) * 2e3 * factor_steradian if has_prior else np.zeros(shape)
     c = 0.2 + 2 * rng.random(shape) if has_weights else np.ones(shape)
 
     inverter = ctis.inverters.ElasticNetInverter(
@@ -277,8 +275,6 @@ def test__call__nnls(
         uncertainty=uncertainty,
         threshold_convergence=1e-10,
         num_iteration=20000,
-        device="cpu",
-        dtype=torch.float64,
     )
     result = inverter(images)
 
@@ -323,7 +319,7 @@ def test__call__lasso():
     function must vanish in every voxel which is filled, and must not be
     negative in any voxel which is empty.
     """
-    images, uncertainty, matrix, shape, _, _ = _problem_small()
+    images, uncertainty, matrix, shape = _problem_small()
     num_sample, num_voxel = matrix.shape
 
     alpha = 1
@@ -334,8 +330,6 @@ def test__call__lasso():
         uncertainty=uncertainty,
         threshold_convergence=1e-10,
         num_iteration=20000,
-        device="cpu",
-        dtype=torch.float64,
     )
     result = inverter(images)
 
@@ -370,8 +364,6 @@ def test__call__guess():
         alpha=1,
         threshold_convergence=1e-8,
         num_iteration=20000,
-        device="cpu",
-        dtype=torch.float64,
     )
 
     result_a = inverter(images_noisy)
@@ -389,17 +381,23 @@ def test__call__guess():
 def test__call__prior():
     """
     As the penalty becomes very strong, ridge regression must return the prior.
+
+    The prior fits the noiseless measurement to within rounding, so the
+    merit function starts as small as rounding allows, and the iteration
+    stops once the duality gap is within its own rounding error.
     """
     inverter = ctis.inverters.RidgeInverter(
         instrument=instrument,
         alpha=1e12,
         prior=scene,
-        device="cpu",
-        dtype=torch.float64,
     )
     result = inverter(images)
 
     assert np.allclose(result.solution.outputs, scene.outputs)
+
+    assert result.success
+    assert result.num_iteration == inverter.num_iteration_check + 1
+    assert "rounding error" in result.message
 
 
 def test__call__penalty_weights():
@@ -410,7 +408,6 @@ def test__call__penalty_weights():
         instrument=instrument,
         alpha=1e-1,
         l1_ratio=0.9,
-        device="cpu",
     )
 
     where = instrument.coordinates_scene.position.x.cell_centers() > 0 * u.arcsec
@@ -437,8 +434,6 @@ def test__call__uncertainty():
     kwargs = dict(
         instrument=instrument,
         num_iteration=50,
-        device="cpu",
-        dtype=torch.float64,
     )
 
     width = np.sqrt(np.maximum(images.outputs.to_value(u.electron), 1)) * u.electron
@@ -458,7 +453,6 @@ def test__call__uncertainty():
         instrument=instrument,
         uncertainty=np.where(images.outputs > 0 * u.electron, width, 0 * u.electron),
         num_iteration=20,
-        device="cpu",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -467,11 +461,230 @@ def test__call__uncertainty():
     assert np.all(np.isfinite(result_zero.solution.outputs))
 
 
+def _noise_model(
+    a: ctis.instruments.AbstractLinearInstrument,
+    data: na.AbstractScalar,
+) -> na.AbstractScalar:
+    """
+    The standard deviation of the noise which the inverters assume of
+    measured images by default, found from the noise model of the instrument
+    itself: the read noise plus a term proportional to the measurement, with
+    both coefficients found by asking the instrument for the uncertainty of
+    an empty and of a uniform scene, floored at the signal of one photon.
+    """
+    unit_scene = ctis.inverters.ElasticNetInverter(instrument=a).unit_scene
+    matrices = a.matrices(backward=False)
+    shape_scene = matrices.shape_scene
+    axes = tuple(matrices.shape_images)
+
+    def _noise(value: float) -> tuple[np.ndarray, np.ndarray]:
+        uniform = na.ScalarArray.ones(shape_scene) * value * unit_scene
+        result = a.image(uniform, noise=False, uncertainty=True).outputs
+        nominal = result.nominal.ndarray_aligned(axes).to_value(u.electron)
+        width = result.width.ndarray_aligned(axes).to_value(u.electron)
+        return nominal, width
+
+    _, width_empty = _noise(0)
+    nominal, width = _noise(1)
+
+    # a pixel which a uniform scene does not reach is given the largest
+    # variance-to-mean ratio of any other
+    variance_read = np.square(width_empty)
+    lit = nominal > 0
+    slope = np.divide(
+        np.square(width) - variance_read,
+        nominal,
+        out=np.zeros_like(nominal),
+        where=lit,
+    )
+    slope = np.where(lit, slope, slope.max())
+
+    data = data.ndarray_aligned(axes).to_value(u.electron)
+    result = np.sqrt(variance_read + slope * np.maximum(data, slope))
+
+    return na.ScalarArray(result << u.electron, axes=axes)
+
+
+def test__call__lines():
+    """
+    A scene of two spectral lines, which overlap on the sensors and each have
+    a quantum yield of their own, is reconstructed with an axis for the
+    lines, and with the noise that the instrument's own noise model gives,
+    which weighs the variance-to-mean ratio of each line by what a uniform
+    scene brings from it.
+    """
+    wavelength_lines = na.ScalarArray([630.0, 630.1] * u.AA, axes="line")
+    velocity = na.linspace(-200, 200, axis="wavelength", num=13) * u.km / u.s
+    wavelength_lines = wavelength_lines * (1 + velocity / astropy.constants.c)
+    wavelength_lines = wavelength_lines.to(u.AA)
+
+    instrument_lines = dataclasses.replace(
+        instrument,
+        coordinates_scene=na.SpectralPositionalVectorArray(
+            wavelength=wavelength_lines,
+            position=instrument.coordinates_scene.position,
+        ),
+        coordinates_sensor=na.SpectralPositionalVectorArray(
+            wavelength=wavelength_lines,
+            position=instrument.coordinates_sensor.position,
+        ),
+        axis_line="line",
+        quantum_yield=na.ScalarArray(np.array([3.75, 2.99]), axes="line")
+        * u.electron
+        / u.photon,
+    )
+
+    scene_lines = na.stack(
+        arrays=[
+            scene.outputs,
+            scene.outputs[dict(wavelength=slice(None, None, -1))] / 2,
+        ],
+        axis="line",
+    )
+    images_lines = instrument_lines.image(scene_lines, noise=False)
+
+    kwargs = dict(
+        instrument=instrument_lines,
+        num_iteration=30,
+    )
+
+    width = _noise_model(instrument_lines, images_lines.outputs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        result = ctis.inverters.ElasticNetInverter(**kwargs)(images_lines)
+        result_explicit = ctis.inverters.ElasticNetInverter(
+            uncertainty=width,
+            **kwargs,
+        )(images_lines)
+
+    solution = result.solution.outputs
+    assert solution.shape["line"] == 2
+    assert np.all(solution >= 0)
+
+    assert np.allclose(solution, result_explicit.solution.outputs, rtol=1e-8)
+
+
+def test__call__where_sensor():
+    """
+    The pixels which the instrument does not model have no part in the
+    inversion, whatever the images hold there.
+    """
+    where = na.ScalarArray.ones(
+        shape=dict(channel=3, sensor_x=24, sensor_y=24),
+        dtype=bool,
+    )
+    where[dict(channel=0, sensor_x=slice(8, 12))] = False
+    instrument_where = dataclasses.replace(instrument, where_sensor=where)
+
+    inverter = ctis.inverters.ElasticNetInverter(
+        instrument=instrument_where,
+        num_iteration=30,
+    )
+
+    outputs = images.outputs
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        result = inverter(images.replace(outputs=np.where(where, outputs, 0)))
+        result_nan = inverter(images.replace(outputs=np.where(where, outputs, np.nan)))
+        result_all = ctis.inverters.ElasticNetInverter(
+            instrument=instrument,
+            num_iteration=30,
+        )(images)
+
+    solution = result.solution.outputs
+    assert np.all(solution == result_nan.solution.outputs)
+    assert np.all(np.isfinite(result.mean_chi_squared))
+    assert np.any(solution != result_all.solution.outputs)
+
+    # the iteration starts from an empty scene, whose images are constant
+    # and have no correlation with anything, and those of every iteration
+    # after it are not
+    correlation = result.correlation_residual
+    assert np.all(np.isnan(correlation[{inverter.axis_iteration: 0}]))
+    assert np.all(np.isfinite(correlation[{inverter.axis_iteration: slice(1, None)}]))
+
+
+#: a small instrument on a linear system of :mod:`optika`, whose matrices
+#: take a scene in photons, and can take one in units of energy
+instrument_optika = _instrument_optika()
+
+unit_energy = u.erg / (u.cm**2 * u.s * u.sr * u.AA)
+
+
+def _scene_optika() -> na.ScalarArray:
+    """A scene which fills the field of view of :data:`instrument_optika`."""
+    matrices = instrument_optika.matrices(backward=False)
+    result = na.random.uniform(
+        low=1,
+        high=2,
+        shape_random=matrices.shape_scene,
+        seed=0,
+    )
+    return result * 1e3 * matrices.unit_scene
+
+
+def test__call__energy():
+    """
+    An instrument whose matrices take a scene in photons reconstructs one in
+    units of energy if asked to, the reconstruction in photons times the
+    energy of the photons of each voxel, and takes a prior in units of energy.
+    """
+    matrices = instrument_optika.matrices(backward=False)
+    assert matrices.energy is not None
+
+    images_optika = instrument_optika.image(_scene_optika(), noise=False)
+
+    energy = matrices.energy * matrices.unit_energy
+    energy = na.ScalarArray(energy, axes=tuple(matrices.shape_scene))
+
+    kwargs = dict(
+        instrument=instrument_optika,
+        prior=(_scene_optika().mean() * energy.mean()).to(unit_energy),
+        num_iteration=20,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        result = ctis.inverters.RidgeInverter(**kwargs)(images_optika)
+        result_energy = ctis.inverters.RidgeInverter(unit=unit_energy, **kwargs)(
+            images_optika
+        )
+
+    solution = result.solution.outputs
+    solution_energy = result_energy.solution.outputs
+
+    assert solution.unit == matrices.unit_scene
+    assert solution_energy.unit == unit_energy
+    assert np.allclose(solution_energy, solution * energy, rtol=1e-10)
+
+
+def test_unit_scene_without_matrices():
+    """
+    An instrument which cannot be expressed as a pair of sparse matrices has
+    no unit of a scene that the inverter can give, and cannot be inverted.
+    """
+    instrument_wavelength = dataclasses.replace(
+        instrument,
+        quantum_yield=na.ScalarArray(np.ones(12), axes="wavelength")
+        * u.electron
+        / u.photon,
+    )
+    inverter = ctis.inverters.ElasticNetInverter(instrument=instrument_wavelength)
+
+    with pytest.raises(ValueError, match="cannot be expressed as a pair of sparse"):
+        inverter.unit_scene
+
+    with pytest.raises(ValueError, match="cannot be expressed as a pair of sparse"):
+        inverter(images)
+
+
 @pytest.mark.parametrize(
     argnames="inverter",
     argvalues=[
-        ctis.inverters.ElasticNetInverter(instrument=instrument, device="cpu"),
-        ctis.inverters.LassoInverter(instrument=instrument, device="cpu"),
+        ctis.inverters.ElasticNetInverter(instrument=instrument),
+        ctis.inverters.LassoInverter(instrument=instrument),
     ],
 )
 def test__call__empty(inverter: ctis.inverters.ElasticNetInverter):
@@ -487,7 +700,6 @@ def test__call__unweighted():
     inverter = ctis.inverters.ElasticNetInverter(
         instrument=instrument,
         uncertainty=0 * u.electron,
-        device="cpu",
     )
     result = inverter(images)
 
@@ -502,7 +714,6 @@ def test__call__recovery():
     inverter = ctis.inverters.ElasticNetInverter(
         instrument=instrument,
         alpha=1e-4,
-        device="cpu",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -524,7 +735,6 @@ def test__call__unit():
     kwargs = dict(
         instrument=instrument,
         num_iteration=20,
-        device="cpu",
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -544,6 +754,8 @@ def test__call__unit():
         dict(alpha=-1),
         dict(l1_ratio=-0.1),
         dict(l1_ratio=1.1),
+        dict(dtype=None),
+        dict(dtype=np.int64),
     ],
 )
 def test__post_init__invalid(kwargs: dict):
@@ -557,7 +769,10 @@ def test__post_init__invalid_instrument():
 
 
 def test__call__invalid():
-    inverter = ctis.inverters.ElasticNetInverter(instrument=instrument, device="cpu")
+    inverter = ctis.inverters.ElasticNetInverter(instrument=instrument)
+
+    with pytest.raises(TypeError, match="with their coordinates"):
+        inverter(images.outputs)
 
     images_shifted = images.replace(
         inputs=images.inputs.replace(position=images.inputs.position + 1 * u.pix),
@@ -571,10 +786,43 @@ def test__call__invalid():
     with pytest.raises(ValueError, match="not one of the axes"):
         inverter(images_stacked)
 
+    images_photons = images.replace(
+        outputs=na.ScalarArray(
+            ndarray=images.outputs.ndarray.value << u.photon,
+            axes=images.outputs.axes,
+        ),
+    )
+    with pytest.raises(ValueError, match="The array of the images is in units of"):
+        inverter(images_photons)
+
     inverter_negative = ctis.inverters.ElasticNetInverter(
         instrument=instrument,
         penalty_weights=-1,
-        device="cpu",
     )
     with pytest.raises(ValueError, match="nonnegative"):
         inverter_negative(images)
+
+    inverter_prior = ctis.inverters.ElasticNetInverter(
+        instrument=instrument,
+        prior=1 * u.s,
+    )
+    with pytest.raises(ValueError, match="`prior` is in units of"):
+        inverter_prior(images)
+
+    inverter_uncertainty = ctis.inverters.ElasticNetInverter(
+        instrument=instrument,
+        uncertainty=1 * u.s,
+    )
+    with pytest.raises(ValueError, match="The uncertainty is in units of"):
+        inverter_uncertainty(images)
+
+
+@pytest.mark.parametrize(
+    argnames="a",
+    argvalues=[instrument, instrument_optika],
+)
+def test__call__invalid_unit(a: ctis.instruments.AbstractLinearInstrument):
+    """A unit which a scene of the instrument cannot be expressed in is refused."""
+    inverter = ctis.inverters.ElasticNetInverter(instrument=a, unit=u.s)
+    with pytest.raises(ValueError, match="`unit` is `s`, which cannot be converted"):
+        inverter(a.image(_scene_optika() if a is instrument_optika else scene))
