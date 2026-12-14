@@ -588,7 +588,7 @@ class MartInverter(
             # voxel, for each frame
             scene = np.empty((num_voxel, num_frame), dtype=dtype)
             for f in range(num_frame):
-                mean = backprojected[..., f] * operators.scale_backproject[..., 0]
+                mean = backprojected[..., f] * operators.scale_backproject_scene[..., 0]
                 mean = mean.reshape(num_channel, -1).mean(axis=0, dtype=np.float64)
                 scene[:, f] = mean.mean()
 

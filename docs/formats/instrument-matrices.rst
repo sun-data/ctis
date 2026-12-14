@@ -74,6 +74,8 @@ fastest:
 - a scene and the columns of :math:`A`, from the axes
   ``axes_scene``: the axis of the spectral lines, if the scene has several,
   followed by the wavelength axis and the two spatial axes;
+  the axis of the lines is the axis of the ions of the instrument,
+  ``axis_ion``, each of which is one line;
 - the images, the rows of :math:`A` and the columns of :math:`B`, from the
   axes ``axes_channel`` followed by ``axes_sensor``, the two spatial axes;
 - the scene of each channel, the rows of :math:`B`, from the axes

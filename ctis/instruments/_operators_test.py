@@ -145,10 +145,21 @@ def test_vertices_unsupported() -> None:
     argvalues=[(1, 4, 1, 1), (3, 4, 1, 1), (3, 4, 5, 6)],
     ids=["for each wavelength", "for each channel", "for each voxel"],
 )
-def test__multiply(multiply: Callable, shape_scale: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    argnames="rows",
+    argvalues=[np.arange(4), np.array([0, 2, 2, 1])],
+    ids=["each row its own", "rows repeated"],
+)
+def test__multiply(
+    multiply: Callable,
+    shape_scale: tuple[int, ...],
+    rows: np.ndarray,
+) -> None:
     """
     The kernel multiplies as numpy does, with a factor which is broadcast
-    along the axes it does not vary along.
+    along the axes it does not vary along, and each element of the result
+    takes the row of the scene it is given, as the lines of one ion take its
+    scene.
     """
     rng = np.random.default_rng(0)
     scene = rng.uniform(1, 2, size=(4, 5, 6, 2))
@@ -156,9 +167,47 @@ def test__multiply(multiply: Callable, shape_scale: tuple[int, ...]) -> None:
     scale = np.broadcast_to(scale, shape_scale[:1] + (4, 5, 6))
     result = np.empty(scale.shape + (2,))
 
-    multiply(scene, scale, result)
+    multiply(scene, scale, rows, result)
 
-    assert np.array_equal(result, scene * scale[..., np.newaxis])
+    assert np.array_equal(result, scene[rows] * scale[..., np.newaxis])
+
+
+def test_add_flux() -> None:
+    """
+    What each line of a block of weights brings to the sensors is the sum of
+    the values of every element of the line, in a dimensionless unit such as
+    a percentage too, which is added where the block puts the line among
+    the lines of the instrument.
+    """
+    elements = np.empty(2, dtype=object)
+    elements[0] = (np.array([0, 1]), np.array([0, 0]), np.array([1.0, 2.0]) * u.percent)
+    elements[1] = (np.array([0]), np.array([1]), np.array([3.0]) * u.percent)
+    weights = (na.ScalarArray(elements, axes="line"), dict(x=2), dict(y=2))
+
+    flux = np.array([1.0, 0, 0])
+    _operators.add_flux(
+        flux=flux,
+        weights=weights,
+        index=dict(line=slice(1, 3)),
+        axis_line="line",
+    )
+
+    assert np.allclose(flux, [1, 0.03, 0.03])
+
+
+def test_blend_lines() -> None:
+    """
+    Each line of an ion is weighted by its share of the photons of the ion
+    which reach the sensors, and the lines of an ion none of whose lines
+    reach them by their shares of its ratios.
+    """
+    result = _operators.blend_lines(
+        flux=np.array([0.0, 2.0, 1.0, 0.0, 0.0]),
+        index_ion=np.array([0, 1, 1, 2, 2]),
+        ratio=np.array([1, 1, 0.5, 1, 3]),
+    )
+
+    assert np.allclose(result, [1, 0.8, 0.2, 0.25, 0.75])
 
 
 def _weights(
