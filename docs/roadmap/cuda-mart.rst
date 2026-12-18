@@ -1,7 +1,7 @@
 CPU and CUDA MART Roadmap
 =========================
 
-*As of 2026-12-14.*
+*As of 2026-12-17.*
 
 Every numerical piece of a fast MART now exists,
 and ``regridding.Regridder`` joins most of them:
@@ -113,7 +113,7 @@ Where things stand
         the gain of each wavelength folded into them,
         one variance-to-mean ratio for each spectral line,
         and the lines of a scene along an axis the instrument names,
-        ``axis_line``, which is ``axis_ion`` from 0.9.0
+        ``axis_line``, which is ``axis_ion`` from 1.0.0
     * - Matrices assembled a wavelength at a time
       - `ctis #54 <https://github.com/sun-data/ctis/pull/54>`__
       - Released in 0.7.0 on 2026-12-03
@@ -141,7 +141,7 @@ Where things stand
         Read from the operators, so it follows every milestone which changes them
     * - Ions which emit several lines, ``axis_ion``
       - `ctis #57 <https://github.com/sun-data/ctis/pull/57>`__
-      - Unmerged, for 0.9.0
+      - Released in 1.0.0 on 2026-12-17
       - The scene of each ion on a grid of velocities,
         imaged by each of its lines at its own rest wavelength
         with a fixed photon ratio, as tempest ties O IV and Mg X,
@@ -711,7 +711,7 @@ M8 is several pull requests, in two parts.
 The first ports tempest, and is what the two gates of M8 hold to,
 with the configuration of tempest:
 
-1. ctis #57, the ions of a scene and the lines each emits, released as ctis 0.9.0.
+1. ctis #57, the ions of a scene and the lines each emits, released in ctis 1.0.0.
 2. In esis, the tied model of tempest in the package:
    the lines of O III and O IV with the ratios of the tied lines,
    the shadow of the storage mask on each sensor measured again,
@@ -1566,7 +1566,7 @@ The rest are questions to settle before the milestone that needs them.
   See `Design`_.
 - **How an instrument names its spectral lines (resolved).**
   With an axis of the coordinates of the scene, which the instrument names:
-  ``axis_ion``, ``axis_line`` before 0.9.0,
+  ``axis_ion``, ``axis_line`` before 1.0.0,
   on :class:`~ctis.instruments.IdealInstrument`
   and :class:`~ctis.instruments.OptikaInstrument` alike.
   Each line has its own wavelengths along the wavelength axis,
