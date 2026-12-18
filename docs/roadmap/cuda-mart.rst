@@ -102,7 +102,7 @@ Where things stand
         the gain of each wavelength folded into them,
         one variance-to-mean ratio for each spectral line,
         and the lines of a scene along an axis the instrument names,
-        ``axis_line``, which is ``axis_ion`` from 0.9.0
+        ``axis_line``, which is ``axis_ion`` from 1.0.0
     * - Matrices assembled a wavelength at a time
       - `ctis #54 <https://github.com/sun-data/ctis/pull/54>`__
       - Unreleased
@@ -1417,7 +1417,7 @@ The rest are questions to settle before the milestone that needs them.
   See `Design`_.
 - **How an instrument names its spectral lines (resolved).**
   With an axis of the coordinates of the scene, which the instrument names:
-  ``axis_ion``, ``axis_line`` before 0.9.0,
+  ``axis_ion``, ``axis_line`` before 1.0.0,
   on :class:`~ctis.instruments.IdealInstrument`
   and :class:`~ctis.instruments.OptikaInstrument` alike.
   Each line has its own wavelengths along the wavelength axis,
