@@ -700,6 +700,10 @@ class InstrumentMatrices:
     """
     The axis of the spectral lines of a scene and its length, or an empty
     dictionary if the scene is one band of wavelengths.
+
+    It is the axis of the ions of the instrument,
+    :attr:`~ctis.instruments.AbstractInstrument.axis_ion`, each of which is
+    one spectral line.
     """
 
     energy: None | np.ndarray = None
