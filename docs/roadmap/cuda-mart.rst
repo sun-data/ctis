@@ -1,7 +1,7 @@
 CPU and CUDA MART Roadmap
 =========================
 
-*As of 2026-12-08.*
+*As of 2026-12-17.*
 
 Every numerical piece of a fast MART now exists,
 and ``regridding.Regridder`` joins most of them:
@@ -37,6 +37,17 @@ and, on synthetic frames whose O V moves as the quiet Sun seen by SUMER,
 how much of a Doppler shift MART recovers:
 a third to a half of it over 3″, and a fifth to a third over 12″;
 see `Frame 15 on the host`_.
+
+Frame 15 was then inverted again with every line of the passband,
+in a coarse pass which also fits the gains of the channels, their vignetting
+and the light which the model lacks.
+It settled most of what the product of M8 needs beyond tempest,
+left one smooth light as a fitted term whose cause is open,
+and left light spread from the images themselves undecided;
+see `The coarse pass of frame 15`_.
+M8 is now a port of tempest, which the gates hold to,
+followed by the product, which carries over what frame 15 taught;
+see `Milestones`_.
 
 Where things stand
 ------------------
@@ -105,7 +116,7 @@ Where things stand
         ``axis_line``, which is ``axis_ion`` from 1.0.0
     * - Matrices assembled a wavelength at a time
       - `ctis #54 <https://github.com/sun-data/ctis/pull/54>`__
-      - Unreleased
+      - Released in 0.7.0 on 2026-12-03
       - The matrices of :class:`~ctis.instruments.IdealInstrument`
         and :class:`~ctis.instruments.OptikaInstrument`
         built with ``regridding.RegridderBuilder``,
@@ -113,7 +124,7 @@ Where things stand
         which fits all seven lines of ESIS at production on the host
     * - Pixels left out of the model, ``where_sensor``
       - `ctis #56 <https://github.com/sun-data/ctis/pull/56>`__
-      - Unreleased
+      - Released in 0.7.0 on 2026-12-03
       - The pixels of its sensor which an instrument models,
         for :class:`~ctis.instruments.IdealInstrument`
         and :class:`~ctis.instruments.OptikaInstrument`:
@@ -121,8 +132,8 @@ Where things stand
         and MART leaves the pixels out of its merit,
         on the matrices and on the reference path alike
     * - Matrices for other codes, ``matrices()``
-      - ctis ``feature/export``, for `ctis #26 <https://github.com/sun-data/ctis/issues/26>`__
-      - Unmerged
+      - `ctis #59 <https://github.com/sun-data/ctis/pull/59>`__
+      - Released in 0.8.0 on 2026-12-10
       - Nothing to the loop itself:
         the matrices it iterates on, with the factors around them folded in,
         as :mod:`scipy` arrays with the noise model and the grids of the instrument,
@@ -130,14 +141,16 @@ Where things stand
         Read from the operators, so it follows every milestone which changes them
     * - Ions which emit several lines, ``axis_ion``
       - `ctis #57 <https://github.com/sun-data/ctis/pull/57>`__
-      - Unmerged
+      - Released in 1.0.0 on 2026-12-17
       - The scene of each ion on a grid of velocities,
         imaged by each of its lines at its own rest wavelength
         with a fixed photon ratio, as tempest ties O IV and Mg X,
         for :class:`~ctis.instruments.IdealInstrument`
         and :class:`~ctis.instruments.OptikaInstrument`:
         each line keeps its own gain and variance-to-mean ratio,
-        and the backprojection of an ion blends those of its lines as tempest does
+        and the backprojection of an ion blends those of its lines as tempest does.
+        The matrices for other codes refuse an instrument whose ions emit lines of their own,
+        which their format has no place for yet
     * - ``torch`` ``Regridder``
       - ctis ``feature/parametric-inverter``, ``feature/elastic-net-inverter``
       - Unmerged
@@ -181,6 +194,12 @@ Where things stand
       - The untied model of ESIS inverted on the host at production,
         on frame 15 and on synthetic frames with known Doppler shifts;
         see `Frame 15 on the host`_
+    * - Coarse pass of frame 15
+      - Local scripts
+      - Throwaway
+      - Every line of the passband, the gains and vignetting of each channel,
+        and the light which the model lacks, fitted on frame 15;
+        see `The coarse pass of frame 15`_
 
 What we learned
 ---------------
@@ -687,6 +706,34 @@ and its stopping rule.
 It also names one thing M8 must change:
 the support, which must not reach past the field stop of today's model.
 See `Frame 15 on the host`_.
+
+M8 is several pull requests, in two parts.
+The first ports tempest, and is what the two gates of M8 hold to,
+with the configuration of tempest:
+
+1. ctis #57, the ions of a scene and the lines each emits, released in ctis 1.0.0.
+2. In esis, the tied model of tempest in the package:
+   the lines of O III and O IV with the ratios of the tied lines,
+   the shadow of the storage mask on each sensor measured again,
+   the distortion fit of esis #91, and a container for the Level-4 cube;
+   then the run of both gates.
+
+The second brings into the product what the coarse pass of frame 15 taught,
+and reports each of its differences from tempest beside the results of the gates;
+see `The coarse pass of frame 15`_:
+
+3. In ctis, light added to the images of an instrument:
+   a fixed image for each channel, such as the lines which a coarse pass subtracts,
+   which counts in the noise as well as in the signal.
+4. In ctis, a gain for each channel and line,
+   and a smooth factor over the field of each channel,
+   which a fit between inversions can set without assembling the matrices again.
+5. In esis, the lines of the whole passband,
+   the calibration of the flight fitted once with them,
+   and the linear system of the coarse pass fixed so that it does not bend the vignetting.
+6. In esis, the Level-4 run in two passes for the 30 frames, four at a time.
+
+Pull requests 3 and 4 are new API in ctis, and are designed before they are built.
 
 Validation and benchmarks
 -------------------------
@@ -1272,6 +1319,108 @@ and reads Doppler shifts as centroids.
 How much of a Doppler shift MART recovers, and the light which the model lacks,
 are open; see `Risks and open questions`_.
 
+The coarse pass of frame 15
+---------------------------
+
+From 2026-12-04 to 2026-12-14, frame 15 was inverted again on the host,
+with throwaway scripts outside the repositories,
+in the coarse pass of a run in two passes:
+every line which CHIANTI gives the quiet Sun in the passband,
+at 0.2% of O V and later at 0.05%, 70 lines of 23 ions against the seven of tempest,
+at 1.5″ and in 3 velocity bins over ±60 km/s.
+Each round inverted the frame,
+then fitted the factors around the matrices with the scene held,
+the part common to every channel left to the scene,
+until they settled, in a few rounds;
+the later runs held MART to 13 updates,
+so that models are compared at the same point,
+and took about 25 minutes, with a peak of 31 GB.
+
+What it settled
+~~~~~~~~~~~~~~~
+
+- **Two passes.**
+  A coarse pass with every line removes the faint ones,
+  which carry about 5% of the light,
+  and a fine pass inverts the seven lines of tempest
+  on the frame less the image of the others.
+  On frame 15 that lowered the light left in the strip past the red edge of O V
+  from 9 to 16 electrons a pixel to 2 to 3,
+  and the redshift of the band along the edge of O V from +18.2 km/s to +8.5,
+  against +13.8 in the product of tempest.
+  The maps of the faint ions are not solar,
+  correlating by 0.13 or less with those of O V and He I:
+  MART uses them as smooth fillers, so they serve only to be subtracted.
+- **A gain and a slope in wavelength for each channel.**
+  They lowered the :math:`\chi^2` of the frame from 1.95e7 to 5.24e6.
+  A gain for each channel and ion lowered it by only 1.5e4 more,
+  and its gains for the faint lines drifted from round to round
+  without changing it, so the product needs no gain for each window.
+- **The vignetting of the model is too strong between channels.**
+  A quadratic factor on the sky for each channel,
+  the exponential of terms in :math:`x`, :math:`y`, :math:`x^2`, :math:`xy` and :math:`y^2`,
+  each of which sums to zero over the channels,
+  lowered :math:`\chi^2` by about 4%.
+  The images keep 0.4 to 0.75 of the differences between channels
+  which the raytrace of the model gives.
+  A power of the raytraced vignetting for each channel
+  came out the same in frames 5, 10 and 25 to within 0.013,
+  so this is a calibration of the flight, to be fitted once, not for each frame.
+- **The coarse pass bent the vignetting with wavelength.**
+  Its linear system, fitted over the whole passband, 558 to 663 Å,
+  made the vignetting between channels up to 17% weaker at He I than the raytrace,
+  where one fitted over the seven lines of tempest does not.
+  The aperture of the filter, 15 mm across and 200 mm before each sensor, causes it:
+  with the aperture opened, the vignetting is the same at every wavelength of the passband.
+  The real shadow of the aperture clips one corner of each sensor, about 150 pixels across,
+  and dims the light past the red edge of O V by 0.4 to 2%.
+- **The constant of each channel is light which enters with the door open.**
+  9.0, 6.5, 5.7 and 13.1 electrons a pixel, nearly uniform,
+  in every frame from 11 to 43, while the door is open,
+  and the same while the light of the passband changes 14 times with the altitude of the rocket,
+  so it is not light of the passband,
+  and is likely visible or ultraviolet light which leaks in.
+  The zero level of Level-1 is right: rebuilt from Level-0, it agrees to 3e-3 electrons.
+  A constant for each channel holds this light;
+  a quadratic over the sensor, or the shape it has in frame 44,
+  where the door closes on it, changed nothing the product needs.
+
+What it left as a fitted term
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **A smooth light past the red edge of O V.**
+  The light left beyond the red edge of O V,
+  where only faint lines land, is smooth, and falls with wavelength.
+  Modeled as the Lyman continuum of hydrogen,
+  the map of He I imaged through the matrices of O V at every wavelength of the passband
+  with the slope of the atlas of SUMER, and fitted for each channel,
+  it fits the red end, and the faint lines red of O V come back to the ratios of CHIANTI.
+  Its amplitude is 2.09, 1.94, 2.03 and 2.57 times the quiet Sun of SUMER:
+  about twice, and a quarter higher in channel 3 than in the others.
+  One amplitude for every channel costs 0.1% of :math:`\chi^2`.
+  Neither the shadow of the filter, nor the response of each channel,
+  nor the slope of its gain, nor the shape of the light of the open door,
+  nor streaks of light scattered by the gratings, nor a halo,
+  explains the difference between the channels.
+  The coarse pass keeps it as a fitted term, and its cause is open.
+
+What it did not decide
+~~~~~~~~~~~~~~~~~~~~~~
+
+- **Light spread from the images themselves.**
+  A halo of exponentials from 8 to 512 pixels wide,
+  streaks along the dispersion, and the PSF of the instrument paper
+  each fit the light outside the images better and the images themselves worse.
+  With the continuum, an isotropic halo lowered :math:`\chi^2` outside the images by 50,000
+  and raised it inside by 122,000;
+  fitted to the light outside the images, the PSF of the instrument paper
+  came out at 1.01 to 1.14 times its own weight.
+  But inside the images MART fits the noise,
+  so a model which spreads light scores worse there even if it is right;
+  see `Risks and open questions`_.
+  Only pixels left out of the fit can decide,
+  and the question goes to M9, with the blurs beside the matrix.
+
 Risks and open questions
 ------------------------
 
@@ -1517,25 +1666,40 @@ The rest are questions to settle before the milestone that needs them.
   can explain only with redshifted voxels at the edge,
   so the edges of the field are red by about 14 km/s in the product of tempest
   and by about 20 km/s on the host.
-  A PSF or a model of the scattered light would give that light its place;
+  The coarse pass of frame 15 gave most of that light its place:
+  the faint lines of the whole passband, a smooth light past the red edge of O V,
+  and the light which enters with the door open.
+  With the faint lines subtracted, the band along the edge of O V is red by 8.5 km/s.
+  Light spread from the images themselves, by a PSF or by scattering, is undecided;
   M9 applies blurs beside the matrix, and an optical PSF can go the same way.
   Until then, the Doppler shifts near the edges of the field are not to be trusted.
+  See `The coarse pass of frame 15`_.
 - **The radiance of the distributed product (M8).**
   On today's model the scene of frame 15 holds a fifth to two fifths of the radiance
   of the FITS files of tempest, depending on the line, in the unit both give.
   Whether the export of tempest scaled its solution,
   or the model has changed that much since, is not known,
   and the second gate of M8, which compares the cube with those files, needs it known.
-- **The throughput of each channel (M8).**
+- **The throughput of each channel (resolved for the product).**
   The four channels of the flight differ in throughput by up to half,
   where the model gives them about the same,
   and their ratios of O V to He I differ from the model by 4 to 11%.
   Tempest normalized each channel of each frame to channel 0,
   and left out gains for each channel and window.
-  M8 normalizes the channels too,
-  and needs a decision on whether to fit a gain for each channel and window,
-  which would correct the ratios between the lines as well.
+  The gates of M8 normalize the channels too.
+  The product fits a gain and a slope in wavelength for each channel,
+  and a correction of the vignetting between channels, in its coarse pass,
+  and no gain for each window, which frame 15 showed it does not need;
+  see `The coarse pass of frame 15`_.
   A normalization of each frame corrects the data, not the instrument,
   so exported matrices do not hold it,
   and a collaborator who inverts the frames of ESIS needs it described beside them;
   a gain fitted into the instrument would be in the matrices.
+- **Comparing models inside the images (M8, M9).**
+  At a fixed number of updates,
+  the mean :math:`\chi^2` of MART inside the images of frame 15 is 0.55 to 0.75:
+  it fits the noise, since on the grid of the coarse pass
+  the scene has more unknowns than the frame has pixels.
+  So a model which spreads light, or is smoother in any other way,
+  scores worse there even if it is right,
+  and only pixels left out of the fit can compare such models fairly.
