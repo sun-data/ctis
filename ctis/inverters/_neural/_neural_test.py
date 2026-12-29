@@ -1481,7 +1481,7 @@ def test_ions() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_cuda(tmp_path: pathlib.Path) -> None:
+def test_cuda(tmp_path: pathlib.Path) -> None:  # pragma: nocover
     """
     A network trained on a GPU learns as one trained on the host does, and
     gives the same scenes there as on the host after it is saved and loaded
