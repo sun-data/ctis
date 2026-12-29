@@ -71,10 +71,9 @@ class UNet(torch.nn.Module):
         ----------
         num_input
             The number of cubes in the input, one for each channel of the CTIS
-            and each spectral line of its scene.
+            and each ion of its scene.
         num_output
-            The number of cubes in the output, one for each spectral line of
-            the scene.
+            The number of cubes in the output, one for each ion of the scene.
         num_filter
             The number of filters at the first level, which doubles at each
             level after it.

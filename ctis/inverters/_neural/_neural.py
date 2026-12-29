@@ -49,13 +49,13 @@ class _Axes:
 
     input: dict[str, int]
     """
-    The axes of the channels and of the spectral lines, and their lengths,
-    which are flattened into the cubes which the network takes.
+    The axes of the channels and of the ions of the scene, and their
+    lengths, which are flattened into the cubes which the network takes.
     """
 
     output: dict[str, int]
     """
-    The axis of the spectral lines and its length, if the scene has one,
+    The axis of the ions of the scene and its length, if the scene has one,
     which is flattened into the cubes which the network gives.
     """
 
@@ -173,9 +173,9 @@ class NeuralNetworkInverter(
             The axes of the frames of the images, which come first among
             the axes of the batch, in this order.
         """
-        shape_line = instrument._shape_line
+        shape_ion = instrument._shape_ion
 
-        axis_input = (*instrument._axis_channel, *shape_line)
+        axis_input = (*instrument._axis_channel, *shape_ion)
         axis_cube = (*instrument.axis_scene_xy, instrument.axis_wavelength)
 
         for ax in (*axis_input, *axis_cube):
@@ -195,7 +195,7 @@ class NeuralNetworkInverter(
         return _Axes(
             batch={ax: shape[ax] for ax in axis_batch},
             input={ax: shape[ax] for ax in axis_input},
-            output={ax: shape_line[ax] for ax in shape_line},
+            output={ax: shape_ion[ax] for ax in shape_ion},
             cube={ax: shape[ax] for ax in axis_cube},
         )
 
@@ -704,7 +704,7 @@ class NeuralNetworkInverter(
         instrument
             The instrument which the network was trained for.
             The file does not hold the instrument, so it is only checked to
-            have as many channels and spectral lines as the network expects.
+            have as many channels and ions as the network expects.
         device
             The :mod:`torch` device to load the network onto,
             such as ``"cpu"`` or ``"cuda"``.
@@ -724,14 +724,14 @@ class NeuralNetworkInverter(
 
         config = saved["config"]
 
-        num_input = instrument.num_channel * math.prod(instrument._shape_line.values())
-        num_output = math.prod(instrument._shape_line.values())
+        num_output = math.prod(instrument._shape_ion.values())
+        num_input = instrument.num_channel * num_output
         if (config["num_input"], config["num_output"]) != (num_input, num_output):
             raise ValueError(
                 f"the network takes {config['num_input']} cubes and gives "
                 f"{config['num_output']}, but the instrument has "
-                f"{instrument.num_channel} channels and {num_output} spectral "
-                f"lines, so it needs one which takes {num_input} and gives "
+                f"{instrument.num_channel} channels and {num_output} ions, "
+                f"so it needs one which takes {num_input} and gives "
                 f"{num_output}."
             )
 

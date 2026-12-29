@@ -6,9 +6,10 @@ import numpy as np
 import pytest
 import astropy.units as u
 import named_arrays as na
+import optika
 import ctis
 from ctis.instruments._instruments_test import (
-    _instrument_optika_lines,
+    _instrument_optika,
     _scene_frames,
 )
 from .._inverters_test import AbstractTestAbstractInverter
@@ -448,20 +449,23 @@ def test_train_scenes_axes():
         )
 
 
-def test_lines():
+def test_ions():
     """
-    An instrument whose scene has several spectral lines gives the network
-    one cube for each channel and line, and gets back one for each line.
+    An instrument whose scene has several ions gives the network one cube
+    for each channel and ion, and gets back one for each ion.
     """
-    a = _instrument_optika_lines()
+    a = _instrument_optika(
+        material=optika.sensors.materials.e2v_ccd97(),
+        ions=[0, 60] * u.nm,
+    )
     shape_frames = dict(sample=4)
-    scenes_lines = _scene_frames(a, shape_frames=shape_frames)
-    images_lines = a.image(scenes_lines, noise=False)
+    scenes_ions = _scene_frames(a, shape_frames=shape_frames)
+    images_ions = a.image(scenes_ions, noise=False)
 
     b = ctis.inverters.NeuralNetworkInverter.train(
         instrument=a,
-        scenes=scenes_lines,
-        images=images_lines,
+        scenes=scenes_ions,
+        images=images_ions,
         num_epoch=1,
         size_batch=2,
         fraction_validation=0.5,
@@ -470,13 +474,13 @@ def test_lines():
         seed=0,
     )
 
-    num_line = a._shape_line[a.axis_line]
-    assert b.network.num_input == a.num_channel * num_line
-    assert b.network.num_output == num_line
+    num_ion = a._shape_ion[a.axis_ion]
+    assert b.network.num_input == a.num_channel * num_ion
+    assert b.network.num_output == num_ion
 
-    result = b(images_lines)
+    result = b(images_ions)
 
-    assert na.shape(result.solution.outputs) == na.shape(scenes_lines.outputs)
+    assert na.shape(result.solution.outputs) == na.shape(scenes_ions.outputs)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
