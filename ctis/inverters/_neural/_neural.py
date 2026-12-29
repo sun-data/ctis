@@ -372,6 +372,10 @@ class NeuralNetworkInverter(
         The spectral lines of an instrument which images several must share
         one variance-to-mean ratio in each channel, since the noise is drawn
         on the sum of their images.
+        The noise of each pixel is drawn on its own, so a sensor which
+        spreads the charge of a photon over neighboring pixels, whose noise
+        is correlated between them, has more noise in a sum of pixels than
+        is drawn here.
         The noisy images are backprojected with the sparse matrices of the
         instrument, on `device`.
 
