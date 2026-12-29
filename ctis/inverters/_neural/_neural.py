@@ -77,10 +77,11 @@ class NeuralNetworkInverter(
     The network takes the backprojection of the images through each channel
     of the instrument, :meth:`~ctis.instruments.AbstractInstrument.backproject`,
     which lies on the same grid as the scene, and gives the scene itself.
-    It is a three-dimensional U-Net :cite:p:`Ronneberger2015`, which convolves
-    along the two axes of position and the axis of wavelength of the scene,
-    and halves the resolution along all three at each level, so that its
-    deepest level sees the whole field of view.
+    Unless another is given to :meth:`train`, it convolves along the two axes
+    of position of the scene alone, with the wavelengths of every
+    backprojection as the features of a pixel, and gives the spectrum of each
+    pixel from a window of the backprojections around it, about as wide as
+    a channel spreads the light of that pixel.
 
     Each frame is divided by the mean of its backprojection before it is
     given to the network, and the scene which the network gives is multiplied
@@ -147,7 +148,7 @@ class NeuralNetworkInverter(
     The axis of :attr:`loss_training` and :attr:`loss_validation`.
     """
 
-    version_format: ClassVar[int] = 1
+    version_format: ClassVar[int] = 2
     """
     The version of the format of the files written by :meth:`save`.
     """
@@ -335,14 +336,28 @@ class NeuralNetworkInverter(
         instrument: ctis.instruments.AbstractInstrument,
         scenes: na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
         images: na.FunctionArray[na.SpectralPositionalVectorArray, na.ScalarArray],
+        scenes_validation: na.FunctionArray[
+            na.SpectralPositionalVectorArray, na.ScalarArray
+        ],
+        images_validation: na.FunctionArray[
+            na.SpectralPositionalVectorArray, na.ScalarArray
+        ],
         num_epoch: int = 100,
         size_batch: int = 8,
         learning_rate: float = 1e-3,
-        fraction_validation: float = 0.2,
-        num_filter: int = 16,
-        num_level: int = 3,
+        learning_rate_final: None | float = None,
+        weight_decay: float = 0,
         norm_gradient: None | float = None,
         patience: None | int = None,
+        window: int = 37,
+        num_filter: int = 128,
+        num_layer: int = 9,
+        network: "None | torch.nn.Module" = None,
+        shape_crop: None | dict[str, int] = None,
+        brightness: float = 1,
+        weight_profile: float = 0,
+        scale_profile: None | u.Quantity = None,
+        path: None | str | pathlib.Path = None,
         seed: None | int = None,
         device: str = "cpu",
         verbose: bool = False,
@@ -350,44 +365,72 @@ class NeuralNetworkInverter(
         """
         Train a network to reconstruct the given scenes from their images.
 
-        A fraction of the frames, chosen at random, is set aside to validate
-        the network, and the network kept is the one after the epoch whose
-        error on those frames is the least.
+        The images of the scenes are given without noise, and new noise is
+        drawn on them in every epoch, from the variance-to-mean ratio of the
+        shot noise and the read noise of the sensor of the instrument, so
+        that the network never sees the same noise twice.
+        The spectral lines of an instrument which images several must share
+        one variance-to-mean ratio in each channel, since the noise is drawn
+        on the sum of their images.
+        The noisy images are backprojected with the sparse matrices of the
+        instrument, on `device`.
+
+        The network is validated after each epoch on frames which the caller
+        sets aside, with noise that stays the same, and the network kept is
+        the one after the epoch whose error on those frames is the least.
+        Frames cut from the same observation resemble each other, so the
+        frames of validation should come from other observations than
+        those of training.
+
+        The error is the mean squared error of the voxels whose truth is
+        known: a voxel of a scene which is not a number, such as one which
+        was not observed, is left out.
+        To it can be added, with `weight_profile`, the squared distance
+        between the true and the reconstructed spectrum of each pixel,
+        which follows the shift and the width of a spectral line however
+        faint the pixel is.
 
         Parameters
         ----------
         instrument
-            The instrument which the network is trained for.
+            The instrument which the network is trained for, which must
+            provide its sparse matrices, as the linear instruments do.
         scenes
             The true scenes, evaluated on the coordinates
             :attr:`~ctis.instruments.AbstractInstrument.coordinates_scene`
             of the instrument, with one or more axes of independent frames.
+            A voxel whose truth is not known is not a number.
         images
-            The images of `scenes`, as the instrument would observe them,
-            for example with its :meth:`~ctis.instruments.AbstractInstrument.image`
-            method, which adds noise by default.
+            The images of `scenes` without noise, for example from the
+            :meth:`~ctis.instruments.AbstractInstrument.image` method of
+            a model of the instrument, with ``noise=False``.
             Must be evaluated on the coordinates
             :attr:`~ctis.instruments.AbstractInstrument.coordinates_sensor`
             of the instrument.
+            They are copied unless they are in single precision, in the unit
+            of the images of the instrument, with the axes of the frames
+            first.
+        scenes_validation
+            The true scenes of the frames set aside to validate the network,
+            like `scenes`.
+        images_validation
+            The images of `scenes_validation` with noise, as the instrument
+            would observe them.
         num_epoch
-            The number of passes over the frames set aside for training.
+            The number of passes over the frames of training.
         size_batch
             The number of frames in each step of the optimizer, and in each
             reconstruction by the trained inverter.
-            It is also the number of elements along the first axis of frames
-            of the images which are backprojected at once, which bounds the
-            memory that the backprojection takes.
         learning_rate
             The learning rate of the Adam optimizer :cite:p:`Kingma2014`.
-        fraction_validation
-            The fraction of the frames which are set aside to validate the
-            network, which must leave at least one frame for each.
-        num_filter
-            The number of filters of the first level of the network, which
-            doubles at each level after it.
-        num_level
-            The number of levels of the network, each of which halves the
-            resolution of the scene.
+        learning_rate_final
+            The learning rate at the end of the training, which it falls to
+            along half a cosine :cite:p:`Loshchilov2016`.
+            If :obj:`None`, the learning rate stays the same.
+        weight_decay
+            The fraction of each weight of the network which a step of the
+            optimizer removes for each unit of the learning rate, decoupled
+            from the gradient :cite:p:`Loshchilov2017`.
         norm_gradient
             The largest norm that the gradient of the error can have in a
             step of the optimizer, beyond which it is scaled down to this
@@ -395,12 +438,60 @@ class NeuralNetworkInverter(
             If :obj:`None`, the gradient is used as it is.
         patience
             The number of epochs in a row without a new least error on the
-            frames set aside for validation after which the training stops
-            early.
+            frames of validation after which the training stops early.
             If :obj:`None`, the training runs for `num_epoch` epochs.
+        window
+            The width, in pixels of the scene, of the window of the
+            backprojections which the spectrum of each pixel is
+            reconstructed from, which must be odd.
+            It is not used if `network` is given.
+        num_filter
+            The number of features of every layer of the network.
+            It is not used if `network` is given.
+        num_layer
+            The number of layers of the network which convolve across the
+            field of view, which must be odd.
+            It is not used if `network` is given.
+        network
+            A network to train instead of the one which `window`,
+            `num_filter` and `num_layer` describe.
+            It takes a tensor with the axes of the batch, the cubes, one for
+            each channel and each ion of the scene, the two axes of position
+            and the axis of wavelength, and gives one with a cube for each
+            ion.
+        shape_crop
+            The two axes of position of the scene and the number of pixels
+            along each of a window of the field of view, placed at random
+            in every step, which the network is trained on.
+            If :obj:`None`, the network is trained on the whole field.
+        brightness
+            The largest factor by which each frame is made brighter or
+            fainter at random in every step, before its noise is drawn,
+            which changes its signal-to-noise ratio.
+            One leaves the frames as they are.
+        weight_profile
+            The weight, in the error, of the squared distance between the
+            true and the reconstructed spectrum of each pixel, each
+            normalized to a sum of one.
+            The distance is the area between the running sums of the two
+            spectra, which is the shift of a line that only moved.
+            Each pixel counts by its radiance over the sum of its radiance
+            and a quarter of the median, over the frames of training, of
+            their mean radiance, so that all but the faintest pixels count
+            nearly alike.
+        scale_profile
+            The distance between two spectra which counts as much as one
+            unit of the squared error, in the unit of the wavelengths of the
+            scene, or of its velocities.
+            It must be given if `weight_profile` is not zero.
+        path
+            A file to save the inverter to each time the error on the frames
+            of validation reaches a new minimum, as :meth:`save` does, so
+            that a training which is interrupted is not lost.
         seed
-            The seed of the random numbers which initialize the network and
-            choose the frames, for a reproducible training.
+            The seed of the random numbers which initialize the network,
+            order the frames, and draw the noise, the windows and the
+            brightness, for a reproducible training.
             If :obj:`None`, they are different every time.
         device
             The :mod:`torch` device to train the network on,
@@ -409,102 +500,287 @@ class NeuralNetworkInverter(
             Whether to print the error after each epoch.
         """
         torch = _torch()
-        from ._network import UNet
+        from . import _network, _training
 
-        if not 0 < fraction_validation < 1:
+        if brightness < 1:
+            raise ValueError(f"`brightness` must be at least one, got {brightness}.")
+
+        if weight_profile and scale_profile is None:
             raise ValueError(
-                f"`fraction_validation` must be between 0 and 1, "
-                f"got {fraction_validation}."
+                "`scale_profile` must be given if `weight_profile` is not zero."
             )
 
-        position_scenes = scenes.inputs.position
-        position_scene = instrument.coordinates_scene.position
-        if not np.all(position_scenes == position_scene):
-            raise ValueError(
-                "`scenes.inputs.position` and "
-                "`instrument.coordinates_scene.position` are not equal."
-            )
-
-        unit = na.unit(scenes.outputs, unit_dimensionless=u.dimensionless_unscaled)
-
-        axes, x, scale = cls._backprojections(instrument, images, unit, size_batch)
-
-        if set(na.shape(scenes.outputs)) - set(axes.batch | axes.output | axes.cube):
-            raise ValueError(
-                f"`scenes` has the axes {tuple(na.shape(scenes.outputs))}, "
-                f"which must be among those of the backprojection of `images`, "
-                f"{tuple(axes.batch | axes.output | axes.cube)}."
-            )
-
-        y = cls._cubes(
-            a=scenes.outputs,
-            batch=axes.batch,
-            cubes=axes.output,
-            cube=axes.cube,
-            unit=unit,
+        values_scenes = instrument._values_scene(scenes, name="scenes")
+        values_images = instrument._values_image(images, integrate=True, name="images")
+        values_scenes_validation = instrument._values_scene(
+            scenes_validation,
+            name="scenes_validation",
         )
-        y = (y / scale).astype(np.float32)
+        values_images_validation = instrument._values_image(
+            images_validation,
+            integrate=True,
+            name="images_validation",
+        )
 
-        num_frame = x.shape[0]
-        num_validation = round(fraction_validation * num_frame)
-        if not 0 < num_validation < num_frame:
-            raise ValueError(
-                f"`fraction_validation` of {fraction_validation} sets aside "
-                f"{num_validation} of the {num_frame} frames, which must leave "
-                f"at least one frame for training and one for validation."
-            )
+        unit = na.unit(values_scenes, unit_dimensionless=u.dimensionless_unscaled)
 
-        rng = np.random.default_rng(seed)
-        index = rng.permutation(num_frame)
-        index_validation = index[:num_validation]
-        index_training = index[num_validation:]
+        noise = _training.Noise(instrument, device)
 
-        # the network is initialized on the host, from its own random numbers,
-        # so that a seed gives the same network on every device
-        with torch.random.fork_rng(devices=[]):
-            if seed is not None:
-                torch.manual_seed(seed)
-            network = UNet(
-                num_input=x.shape[1],
-                num_output=y.shape[1],
-                num_filter=num_filter,
-                num_level=num_level,
-            )
-        network = network.to(device)
+        operators = instrument._operators(None)
+        shape_images = operators.shape_images
+        shape_voxels = operators.shape_channel | operators.shape_scene
+        unit_images = operators.unit_images
 
-        optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
-
-        def loss_mean(index: np.ndarray, step: bool) -> float:
+        def arrays(
+            values_scenes: na.AbstractScalar,
+            values_images: na.AbstractScalar,
+            name: str,
+        ) -> tuple[_Axes, np.ndarray, np.ndarray, np.ndarray]:
             """
-            The mean squared error of some frames, in batches, taking a step
-            of the optimizer after each batch if asked to.
+            The roles of the axes of some frames, their images with the
+            frames first, their scenes as the network gives them, without
+            the voxels which are not a number, and which voxels those are.
 
             Parameters
             ----------
-            index
-                The indices of the frames.
-            step
-                Whether to train the network on these frames.
+            values_scenes
+                The scenes of the frames.
+            values_images
+                The images of the frames.
+            name
+                What the error calls the frames.
             """
-            network.train(step)
-            total = 0.0
-            for i in range(0, len(index), size_batch):
-                batch = index[i : i + size_batch]
-                x_batch = torch.from_numpy(x[batch]).to(device)
-                y_batch = torch.from_numpy(y[batch]).to(device)
-                with torch.set_grad_enabled(step):
-                    loss = torch.nn.functional.mse_loss(network(x_batch), y_batch)
-                if step:
-                    optimizer.zero_grad()
-                    loss.backward()
-                    if norm_gradient is not None:
-                        torch.nn.utils.clip_grad_norm_(
-                            network.parameters(),
-                            max_norm=norm_gradient,
-                        )
-                    optimizer.step()
-                total += loss.item() * len(batch)
-            return total / len(index)
+            shape = na.shape(values_images)
+            for ax in shape_images:
+                if ax not in shape:
+                    raise ValueError(
+                        f"`images{name}` must vary along {ax!r}, "
+                        f"but it only has the axes {tuple(shape)}."
+                    )
+            shape_frames = {ax: shape[ax] for ax in shape if ax not in shape_images}
+            if not shape_frames.keys().isdisjoint(shape_voxels):
+                raise ValueError(
+                    f"`images{name}` has the axes {tuple(shape)}, and those of "
+                    f"its frames, {tuple(shape_frames)}, cannot be axes of the "
+                    f"scene, {tuple(operators.shape_scene)}."
+                )
+
+            axes = cls._axes(
+                instrument=instrument,
+                shape=shape_voxels | shape_frames,
+                axis_frames=tuple(shape_frames),
+            )
+
+            shape_truth = axes.batch | axes.output | axes.cube
+            if set(na.shape(values_scenes)) - set(shape_truth):
+                raise ValueError(
+                    f"`scenes{name}` has the axes {tuple(na.shape(values_scenes))}, "
+                    f"which must be among those of the backprojection of "
+                    f"`images{name}`, {tuple(shape_truth)}."
+                )
+
+            x = cls._cubes(
+                a=values_images,
+                batch=axes.batch,
+                cubes=dict(),
+                cube=shape_images,
+                unit=unit_images,
+            )
+            x = x.reshape((x.shape[0],) + tuple(shape_images.values()))
+
+            y = cls._cubes(
+                a=values_scenes,
+                batch=axes.batch,
+                cubes=axes.output,
+                cube=axes.cube,
+                unit=unit,
+            )
+            # a new array, since the cubes can share the memory of the scenes
+            mask = np.isfinite(y)
+            y = np.where(mask, y, np.float32(0))
+
+            return axes, x, y, mask
+
+        axes, x, y, mask = arrays(values_scenes, values_images, "")
+        _, x_validation, y_validation, mask_validation = arrays(
+            values_scenes_validation,
+            values_images_validation,
+            "_validation",
+        )
+
+        num_frame = x.shape[0]
+        num_frame_validation = x_validation.shape[0]
+        if not num_frame or not num_frame_validation:
+            raise ValueError(
+                f"There must be at least one frame of training and one of "
+                f"validation, got {num_frame} and {num_frame_validation}."
+            )
+
+        backprojector = _training.Backprojector(
+            instrument=instrument,
+            unit=unit,
+            axes_input=tuple(axes.input),
+            axes_cube=tuple(axes.cube),
+            device=device,
+        )
+
+        # the window of the field of view which each step is trained on
+        axis_xy = tuple(axes.cube)[:2]
+        size_crop = None
+        if shape_crop is not None:
+            if set(shape_crop) != set(axis_xy):
+                raise ValueError(
+                    f"`shape_crop` must give the number of pixels along each of "
+                    f"the two axes of position of the scene, {axis_xy}, "
+                    f"got {shape_crop}."
+                )
+            size_crop = tuple(shape_crop[ax] for ax in axis_xy)
+            for ax, num in zip(axis_xy, size_crop):
+                if not 0 < num <= axes.cube[ax]:
+                    raise ValueError(
+                        f"`shape_crop` has {num} pixels along {ax!r}, which must "
+                        f"be between one and the {axes.cube[ax]} of the scene."
+                    )
+
+        # the scenes stay on the host, and each batch is sent to the device
+        y = torch.from_numpy(y)
+        mask = torch.from_numpy(mask)
+        y_validation = torch.from_numpy(y_validation)
+        mask_validation = torch.from_numpy(mask_validation)
+
+        # the weight of each pixel in the distance between the spectra, and
+        # the distance between the cells along wavelength
+        weight = None
+        weight_validation = None
+        spacing = None
+        if weight_profile:
+            spacing = cls._spacing(instrument, scale_profile, axes).to(device)
+
+            total, trusted = cls._totals(y, mask)
+            means = [float(t[k].mean()) for t, k in zip(total, trusted) if k.any()]
+            if not means:
+                raise ValueError(
+                    "No pixel of `scenes` has a spectrum which the distance "
+                    "between the spectra can be measured on."
+                )
+            reference = 0.25 * float(np.median(means))
+            weight = torch.where(trusted, total / (total + reference), 0)
+
+            total, trusted = cls._totals(y_validation, mask_validation)
+            weight_validation = torch.where(trusted, total / (total + reference), 0)
+            del total, trusted
+
+        rng = np.random.default_rng(seed)
+        generator = torch.Generator(device=device)
+        if seed is None:
+            generator.seed()
+        else:
+            generator.manual_seed(seed)
+
+        if network is None:
+            # the network is initialized on the host, from its own random
+            # numbers, so that a seed gives the same network on every device
+            with torch.random.fork_rng(devices=[]):
+                if seed is not None:
+                    torch.manual_seed(seed)
+                network = _network.WindowNetwork(
+                    num_input=math.prod(axes.input.values()),
+                    num_output=math.prod(axes.output.values()),
+                    num_wavelength=tuple(axes.cube.values())[~0],
+                    dilations=_network.dilations(window, num_layer),
+                    num_filter=num_filter,
+                )
+        network = network.to(device)
+
+        if path is not None and cls._architecture(network) is None:
+            raise TypeError(
+                f"only a network of this package can be saved to `path`, "
+                f"got {type(network)}."
+            )
+
+        optimizer = torch.optim.AdamW(
+            network.parameters(),
+            lr=learning_rate,
+            weight_decay=weight_decay,
+        )
+        scheduler = None
+        if learning_rate_final is not None:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer,
+                T_max=num_epoch * math.ceil(num_frame / size_batch),
+                eta_min=learning_rate_final,
+            )
+
+        def loss_of(
+            prediction: "torch.Tensor",
+            y_batch: "torch.Tensor",
+            mask_batch: "torch.Tensor",
+            weight_batch: "None | torch.Tensor",
+        ) -> "torch.Tensor":
+            """
+            The error of the reconstruction of some frames.
+
+            Parameters
+            ----------
+            prediction
+                The output of the network.
+            y_batch
+                The true scenes, as the network gives them.
+            mask_batch
+                Whether the truth of each voxel is known.
+            weight_batch
+                The weight of each pixel in the distance between the
+                spectra, if it is part of the error.
+            """
+            loss = _training.loss_squared(prediction, y_batch, mask_batch)
+            if weight_batch is not None:
+                loss = loss + weight_profile * _training.loss_profile(
+                    prediction=prediction,
+                    truth=y_batch,
+                    mask=mask_batch,
+                    weight=weight_batch,
+                    spacing=spacing,
+                )
+            return loss
+
+        # the frames of validation keep the noise they were given with, and
+        # are scored one at a time, so that their error does not depend on
+        # the size of the batch
+        batches_validation = []
+        with torch.no_grad():
+            for i in range(num_frame_validation):
+                batch = slice(i, i + 1)
+                x_batch = torch.from_numpy(x_validation[batch]).to(device)
+                x_batch, scale = backprojector(x_batch)
+                scale = scale.cpu()
+                batches_validation.append(
+                    (
+                        x_batch.cpu(),
+                        y_validation[batch] / scale,
+                        mask_validation[batch],
+                        None if weight_validation is None else weight_validation[batch],
+                    )
+                )
+
+        metadata = dict(
+            date=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            ctis=importlib.metadata.version("ctis"),
+            torch=str(torch.__version__),
+            num_frame_training=str(num_frame),
+            num_frame_validation=str(num_frame_validation),
+            num_epoch=str(num_epoch),
+            size_batch=str(size_batch),
+            learning_rate=str(learning_rate),
+            learning_rate_final=str(learning_rate_final),
+            weight_decay=str(weight_decay),
+            norm_gradient=str(norm_gradient),
+            patience=str(patience),
+            shape_crop=str(shape_crop),
+            brightness=str(brightness),
+            weight_profile=str(weight_profile),
+            scale_profile=str(scale_profile),
+            seed=str(seed),
+        )
 
         loss_training = []
         loss_validation = []
@@ -512,9 +788,86 @@ class NeuralNetworkInverter(
         state_best = None
         epoch_best = 0
 
+        def inverter() -> Self:
+            """The inverter of the network as it is, with the errors so far."""
+            return cls(
+                instrument=instrument,
+                network=network,
+                unit=unit,
+                loss_training=na.ScalarArray(np.array(loss_training), cls.axis_epoch),
+                loss_validation=na.ScalarArray(
+                    np.array(loss_validation), cls.axis_epoch
+                ),
+                metadata=metadata | dict(epoch_best=str(epoch_best)),
+                size_batch=size_batch,
+            )
+
         for epoch in range(num_epoch):
-            loss_training.append(loss_mean(rng.permutation(index_training), True))
-            loss_validation.append(loss_mean(index_validation, False))
+            network.train()
+            total = 0.0
+            index = rng.permutation(num_frame)
+            for i in range(0, num_frame, size_batch):
+                batch = np.sort(index[i : i + size_batch])
+                with torch.no_grad():
+                    x_batch = torch.from_numpy(x[batch]).to(device)
+                    y_batch = y[batch].to(device)
+                    mask_batch = mask[batch].to(device)
+                    weight_batch = None if weight is None else weight[batch].to(device)
+
+                    # each frame brighter or fainter by a random factor
+                    if brightness != 1:
+                        log = np.log(brightness)
+                        factor = np.exp(rng.uniform(-log, log, size=len(batch)))
+                        factor = torch.from_numpy(factor.astype(np.float32)).to(device)
+                        x_batch = x_batch * factor.reshape(
+                            (-1,) + (1,) * (x_batch.ndim - 1)
+                        )
+                        y_batch = y_batch * factor.reshape(-1, 1, 1, 1, 1)
+
+                    x_batch = noise(x_batch, generator)
+                    x_batch, scale = backprojector(x_batch)
+                    y_batch = y_batch / scale
+
+                    # a random window of the field of view
+                    if size_crop is not None:
+                        i_x = rng.integers(0, x_batch.shape[2] - size_crop[0] + 1)
+                        i_y = rng.integers(0, x_batch.shape[3] - size_crop[1] + 1)
+                        crop = (
+                            slice(None),
+                            slice(None),
+                            slice(i_x, i_x + size_crop[0]),
+                            slice(i_y, i_y + size_crop[1]),
+                        )
+                        x_batch = x_batch[crop]
+                        y_batch = y_batch[crop]
+                        mask_batch = mask_batch[crop]
+                        if weight_batch is not None:
+                            weight_batch = weight_batch[crop]
+
+                loss = loss_of(network(x_batch), y_batch, mask_batch, weight_batch)
+                optimizer.zero_grad()
+                loss.backward()
+                if norm_gradient is not None:
+                    torch.nn.utils.clip_grad_norm_(
+                        network.parameters(),
+                        max_norm=norm_gradient,
+                    )
+                optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
+                total += loss.item() * len(batch)
+            loss_training.append(total / num_frame)
+
+            network.eval()
+            total = 0.0
+            with torch.no_grad():
+                for batch in batches_validation:
+                    x_batch, y_batch, mask_batch, weight_batch = (
+                        None if a is None else a.to(device) for a in batch
+                    )
+                    loss = loss_of(network(x_batch), y_batch, mask_batch, weight_batch)
+                    total += loss.item()
+            loss_validation.append(total / num_frame_validation)
 
             if verbose:  # pragma: nocover
                 print(
@@ -529,6 +882,8 @@ class NeuralNetworkInverter(
                 state_best = {
                     k: v.detach().clone() for k, v in network.state_dict().items()
                 }
+                if path is not None:
+                    inverter().save(path)
 
             if patience is not None and epoch - epoch_best >= patience:
                 break
@@ -537,30 +892,112 @@ class NeuralNetworkInverter(
             network.load_state_dict(state_best)
         network.eval()
 
-        metadata = dict(
-            date=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            ctis=importlib.metadata.version("ctis"),
-            torch=str(torch.__version__),
-            num_frame_training=str(len(index_training)),
-            num_frame_validation=str(len(index_validation)),
-            num_epoch=str(num_epoch),
-            size_batch=str(size_batch),
-            learning_rate=str(learning_rate),
-            norm_gradient=str(norm_gradient),
-            patience=str(patience),
-            epoch_best=str(epoch_best),
-            seed=str(seed),
-        )
+        return inverter()
 
-        return cls(
-            instrument=instrument,
-            network=network,
-            unit=unit,
-            loss_training=na.ScalarArray(np.array(loss_training), cls.axis_epoch),
-            loss_validation=na.ScalarArray(np.array(loss_validation), cls.axis_epoch),
-            metadata=metadata,
-            size_batch=size_batch,
-        )
+    @classmethod
+    def _totals(
+        cls,
+        truth: "torch.Tensor",
+        mask: "torch.Tensor",
+    ) -> "tuple[torch.Tensor, torch.Tensor]":
+        """
+        The radiance of every pixel of some scenes and whether its spectrum
+        can be trusted, a few frames at a time, to bound the memory.
+
+        Parameters
+        ----------
+        truth
+            The true scenes, with the frames first and the wavelength last.
+        mask
+            Whether the truth of each voxel is known.
+        """
+        torch = _torch()
+        from . import _training
+
+        total = []
+        trusted = []
+        for i in range(0, len(truth), 64):
+            a, b = _training.totals(truth[i : i + 64], mask[i : i + 64])
+            total.append(a)
+            trusted.append(b)
+        return torch.cat(total), torch.cat(trusted)
+
+    @classmethod
+    def _spacing(
+        cls,
+        instrument: ctis.instruments.AbstractInstrument,
+        scale: u.Quantity,
+        axes: _Axes,
+    ) -> "torch.Tensor":
+        """
+        The distance between the centers of neighboring cells of the scene
+        along wavelength, in units of a given distance, as a tensor which
+        broadcasts against the cubes that the network gives without their
+        last wavelength.
+
+        Parameters
+        ----------
+        instrument
+            The instrument which the network is trained for.
+        scale
+            The distance which counts as one, in the unit of the wavelengths
+            of the scene, or of its velocities.
+        axes
+            The roles of the axes of the scenes.
+        """
+        torch = _torch()
+
+        coordinates = instrument.coordinates_scene
+        axis_wavelength = instrument.axis_wavelength
+
+        unit = u.Quantity(scale).unit
+        if unit.is_equivalent(u.AA):
+            vertices = coordinates.wavelength
+        elif unit.is_equivalent(u.km / u.s) and hasattr(coordinates, "velocity"):
+            vertices = coordinates.velocity
+        else:
+            raise ValueError(
+                f"`scale_profile` must be in the unit of the wavelengths of "
+                f"the scene, or of its velocities if it has them, got {unit}."
+            )
+
+        vertices = na.as_named_array(vertices)
+        shape = axes.output | {axis_wavelength: axes.cube[axis_wavelength] + 1}
+        if set(vertices.shape) - set(shape):
+            raise ValueError(
+                f"The distance between the spectra needs the wavelengths of "
+                f"the scene to vary along {tuple(shape)} alone, but they have "
+                f"the axes {tuple(vertices.shape)}."
+            )
+        vertices = vertices.broadcast_to(shape).ndarray_aligned(tuple(shape))
+        vertices = u.Quantity(vertices, copy=False).to_value(unit)
+        vertices = vertices.reshape(-1, vertices.shape[~0])
+
+        width = np.abs(np.diff(vertices, axis=~0))
+        spacing = (width[..., :-1] + width[..., 1:]) / 2
+        spacing = spacing / u.Quantity(scale).value
+
+        spacing = spacing.reshape(spacing.shape[0], 1, 1, spacing.shape[~0])
+
+        return torch.from_numpy(spacing.astype(np.float32))
+
+    @classmethod
+    def _architecture(cls, network: "torch.nn.Module") -> None | str:
+        """
+        The name which a network of this package is saved under, or
+        :obj:`None` for any other network.
+
+        Parameters
+        ----------
+        network
+            The network.
+        """
+        from . import _network
+
+        for name, architecture in _network.architectures.items():
+            if type(network) is architecture:
+                return name
+        return None
 
     def __call__(
         self,
@@ -638,13 +1075,12 @@ class NeuralNetworkInverter(
             The file to write.
         """
         torch = _torch()
-        from ._network import UNet
 
         network = self.network
-        if not isinstance(network, UNet):
+        architecture = self._architecture(network)
+        if architecture is None:
             raise TypeError(
-                f"only the network built by `train` can be saved, "
-                f"got {type(network)}."
+                f"only a network of this package can be saved, " f"got {type(network)}."
             )
 
         state = {k: v.detach().cpu() for k, v in network.state_dict().items()}
@@ -676,6 +1112,7 @@ class NeuralNetworkInverter(
         torch.save(
             dict(
                 version_format=self.version_format,
+                architecture=architecture,
                 config=network.config,
                 state=state,
                 unit=self.unit.to_string(),
@@ -710,16 +1147,25 @@ class NeuralNetworkInverter(
             such as ``"cpu"`` or ``"cuda"``.
         """
         torch = _torch()
-        from ._network import UNet
+        from . import _network
 
         saved = torch.load(path, map_location=device, weights_only=True)
 
         version_format = saved["version_format"]
-        if version_format != cls.version_format:
+        if version_format not in (1, cls.version_format):
             raise ValueError(
                 f"the file was written in version {version_format} of the "
-                f"format, but this version of ctis reads version "
+                f"format, but this version of ctis reads up to version "
                 f"{cls.version_format}."
+            )
+
+        # the first version of the format only held U-Nets
+        architecture = saved.get("architecture", "unet")
+        if architecture not in _network.architectures:
+            raise ValueError(
+                f"the file holds a network of the kind {architecture!r}, but "
+                f"this version of ctis only knows "
+                f"{tuple(_network.architectures)}."
             )
 
         config = saved["config"]
@@ -735,7 +1181,7 @@ class NeuralNetworkInverter(
                 f"{num_output}."
             )
 
-        network = UNet(**config)
+        network = _network.architectures[architecture](**config)
         network.load_state_dict(saved["state"])
         network = network.to(device)
         network.eval()

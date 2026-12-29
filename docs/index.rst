@@ -69,9 +69,10 @@ Features
   :cite:p:`Gordon1970`,
   which iterates until the mean :math:`\chi^2` of the predicted images stops improving.
 - :class:`~ctis.inverters.NeuralNetworkInverter`,
-  a three-dimensional convolutional neural network :cite:p:`Ronneberger2015`
-  trained on scenes whose truth is known,
-  which can be saved to a file and loaded again.
+  a convolutional neural network trained on scenes whose truth is known,
+  with new noise in every epoch,
+  which gives the spectrum of each pixel from a window of the backprojections around it,
+  and can be saved to a file and loaded again.
   It needs PyTorch, which is an optional dependency.
 - :mod:`Merit functions <ctis.inverters.merit>` for judging an inversion:
   the mean :math:`\chi^2`,

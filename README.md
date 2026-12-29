@@ -68,8 +68,9 @@ pip install ctis[torch]
   an implementation of the multiplicative algebraic reconstruction technique (MART),
   which iterates until the mean χ² of the predicted images stops improving.
 - [`NeuralNetworkInverter`](https://ctis.readthedocs.io/en/latest/_autosummary/ctis.inverters.NeuralNetworkInverter.html),
-  a three-dimensional convolutional neural network (a U-Net) trained on scenes whose
-  truth is known, which can be saved to a file and loaded again.
+  a convolutional neural network trained on scenes whose truth is known, with new
+  noise in every epoch, which gives the spectrum of each pixel from a window of the
+  backprojections around it, and can be saved to a file and loaded again.
   It needs PyTorch, which is an optional dependency.
 - [Merit functions](https://ctis.readthedocs.io/en/latest/_autosummary/ctis.inverters.merit.html)
   for judging an inversion: the mean χ², and the correlation between the predicted
