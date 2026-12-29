@@ -750,7 +750,9 @@ class NeuralNetworkInverter(
         with torch.no_grad():
             for i in range(num_frame_validation):
                 batch = slice(i, i + 1)
-                x_batch = torch.from_numpy(x_validation[batch]).to(device)
+                # a copy, since the images can be an array which is not
+                # writable, which a tensor cannot share
+                x_batch = torch.from_numpy(np.array(x_validation[batch])).to(device)
                 x_batch, scale = backprojector(x_batch)
                 scale = scale.cpu()
                 batches_validation.append(

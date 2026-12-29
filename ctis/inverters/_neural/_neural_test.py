@@ -2,6 +2,7 @@ import sys
 import pathlib
 import subprocess
 import dataclasses
+import warnings
 import numpy as np
 import pytest
 import astropy.units as u
@@ -897,6 +898,69 @@ def test_train_mask() -> None:
         **(kwargs_train | dict(learning_rate=0)),
     )
     assert np.allclose(c.loss_validation, a.loss_validation, rtol=1e-6)
+
+
+def test_train_readonly() -> None:
+    """
+    Frames which cannot be written to, such as those of a file mapped into
+    memory, are trained on as any others, and left as they were.
+    """
+
+    def readonly(a: na.FunctionArray, dtype: type) -> na.FunctionArray:
+        """
+        A copy of some frames which cannot be written to, with the frames
+        first.
+
+        Parameters
+        ----------
+        a
+            The frames.
+        dtype
+            The precision of the copy.
+        """
+        outputs = a.outputs
+        axes = ("sample",) + tuple(ax for ax in outputs.axes if ax != "sample")
+        ndarray = outputs.ndarray_aligned(axes).astype(dtype, order="C")
+        ndarray.setflags(write=False)
+        return dataclasses.replace(a, outputs=na.ScalarArray(ndarray, axes=axes))
+
+    kwargs = dict(
+        instrument=instrument,
+        scenes=readonly(scenes, np.float32),
+        images=readonly(images_training, np.float32),
+        scenes_validation=readonly(scenes_validation, np.float32),
+        images_validation=readonly(images_validation, np.float32),
+    )
+    expected = {
+        name: kwargs[name].outputs.ndarray.copy()
+        for name in kwargs
+        if name != "instrument"
+    }
+
+    # the images are not copied, so the training has them as they are
+    operators = instrument._operators(None)
+    plain = ctis.inverters.NeuralNetworkInverter._cubes(
+        a=kwargs["images_validation"].outputs,
+        batch=dict(sample=3),
+        cubes=dict(),
+        cube=operators.shape_images,
+        unit=operators.unit_images,
+    )
+    assert np.shares_memory(plain, kwargs["images_validation"].outputs.ndarray)
+    assert not plain.flags.writeable
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        a = ctis.inverters.NeuralNetworkInverter.train(**kwargs, **kwargs_train)
+
+    for name in expected:
+        assert np.array_equal(kwargs[name].outputs.ndarray, expected[name])
+
+    # single precision gives the same training to within its rounding
+    for name in ("loss_training", "loss_validation"):
+        loss = getattr(a, name).ndarray
+        loss_expected = getattr(inverter, name).ndarray
+        assert np.allclose(loss, loss_expected, rtol=1e-4, atol=0)
 
 
 def test_train_norm_gradient() -> None:

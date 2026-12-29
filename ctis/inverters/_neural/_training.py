@@ -145,8 +145,10 @@ class Backprojector:
 
         self.where = None
         if operators.where is not None:
+            # a copy, since a tensor cannot share an array which is not
+            # writable, as one which is broadcast is not
             where = np.broadcast_to(operators.where, self.shape_images)
-            where = np.ascontiguousarray(where).reshape(self.shape_input)
+            where = np.array(where).reshape(self.shape_input)
             self.where = torch.from_numpy(where).to(device)
 
         self.index_line = None
@@ -303,8 +305,10 @@ class Noise:
 
         self.where = None
         if operators.where is not None:
+            # a copy, since a tensor cannot share an array which is not
+            # writable, as one which is broadcast is not
             where = np.broadcast_to(operators.where, shape_images)
-            self.where = torch.from_numpy(np.ascontiguousarray(where)).to(device)
+            self.where = torch.from_numpy(np.array(where)).to(device)
 
     def __call__(
         self,
