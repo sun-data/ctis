@@ -528,7 +528,7 @@ def test__call__lines():
             wavelength=wavelength_lines,
             position=instrument.coordinates_sensor.position,
         ),
-        axis_line="line",
+        axis_ion="line",
         quantum_yield=na.ScalarArray(np.array([3.75, 2.99]), axes="line")
         * u.electron
         / u.photon,
