@@ -372,10 +372,13 @@ class NeuralNetworkInverter(
         The spectral lines of an instrument which images several must share
         one variance-to-mean ratio in each channel, since the noise is drawn
         on the sum of their images.
-        The noise of each pixel is drawn on its own, so a sensor which
-        spreads the charge of a photon over neighboring pixels, whose noise
-        is correlated between them, has more noise in a sum of pixels than
-        is drawn here.
+        The noise of each pixel is drawn on its own.
+        A sensor which spreads the charge of a photon over neighboring pixels
+        blurs the image and correlates the noise of neighboring pixels.
+        The images given here should hold that blur, since a network trained
+        on sharper images than it is used on reconstructs the spectra worse.
+        The correlation is not drawn, so a sum of pixels has less noise here
+        than on such a sensor.
         The noisy images are backprojected with the sparse matrices of the
         instrument, on `device`.
 
@@ -408,6 +411,8 @@ class NeuralNetworkInverter(
             The images of `scenes` without noise, for example from the
             :meth:`~ctis.instruments.AbstractInstrument.image` method of
             a model of the instrument, with ``noise=False``.
+            If the sensor spreads charge over neighboring pixels, they should
+            be blurred as the sensor blurs them.
             Must be evaluated on the coordinates
             :attr:`~ctis.instruments.AbstractInstrument.coordinates_sensor`
             of the instrument.
