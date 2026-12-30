@@ -983,6 +983,9 @@ class AbstractInstrument(
         :meth:`_check_axes` calls this, so an instrument whose ions are
         named wrongly says so from every method which takes a scene or
         images, and when its matrices are assembled.
+        Assigning the names keeps the matrices, so
+        :meth:`AbstractLinearInstrument._operators` calls it as well,
+        whenever the matrices are asked for.
 
         Raises
         ------
@@ -1018,7 +1021,12 @@ class AbstractInstrument(
                 f"scene, but its shape is {shape}."
             )
 
-        names = ion.explicit.ndarray.tolist()
+        # the names can be numbers with a unit, such as the rest wavelengths
+        # of the ions, which are compared without it
+        names = ion.explicit.ndarray
+        if isinstance(names, u.Quantity):
+            names = names.value
+        names = names.tolist()
         repeated = sorted({repr(name) for name in names if names.count(name) > 1})
         if repeated:
             raise ValueError(
@@ -1414,6 +1422,9 @@ class AbstractLinearInstrument(
         they keep their factors as well as their matrices.
         The matrices themselves are kept for as long as :attr:`weights` would
         be.
+        They do not depend on the names of the ions, :attr:`ion`, which are
+        checked each time, see :meth:`_check_ion`, so wrong names are refused
+        while the matrices which are kept stay as they are.
 
         A subclass which replaces a method that the operators stand in for
         does not provide them, see :meth:`_overridden`.
@@ -1436,6 +1447,12 @@ class AbstractLinearInstrument(
 
         if self._overridden():
             return None
+
+        # the matrices do not depend on the names of the ions, so assigning
+        # the names keeps them, and the names are checked here: before
+        # matrices which are kept are given, to be exported with names which
+        # nothing has checked, and before any are released
+        self._check_ion()
 
         # the pixels which the instrument models are applied around the
         # matrices, as the factors are, for every instrument

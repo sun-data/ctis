@@ -5132,6 +5132,12 @@ def test_ion(a: ctis.instruments.AbstractLinearInstrument) -> None:
             ValueError,
             "gives 'O 5' to more than one",
         ),
+        (
+            instrument_ions,
+            na.ScalarArray([629.7, 629.7] * u.AA, axes="ion"),
+            ValueError,
+            "gives 629.7 to more than one",
+        ),
     ],
     ids=[
         "no axis of ions",
@@ -5140,6 +5146,7 @@ def test_ion(a: ctis.instruments.AbstractLinearInstrument) -> None:
         "another length",
         "a name twice",
         "a name twice, optika",
+        "a quantity twice",
     ],
 )
 def test_ion_invalid(
@@ -5200,3 +5207,63 @@ def test_matrices_ion(tmp_path: pathlib.Path) -> None:
         assert "coordinates/ion" not in file
 
     assert ctis.instruments.InstrumentMatrices.load(path).ion is None
+
+
+@pytest.mark.parametrize(
+    argnames="ion",
+    argvalues=[
+        na.ScalarArray([629.7, 609.8] * u.AA, axes="ion"),
+        na.ScalarArray(np.array([8, 12]), axes="ion"),
+    ],
+    ids=["quantities", "numbers"],
+)
+def test_ion_numbers(tmp_path: pathlib.Path, ion: na.ScalarArray) -> None:
+    """
+    Names which are numbers, with a unit or without, as those of the
+    channels can be, are taken as strings are: an ion is found by its name,
+    and the names are saved with the matrices and read back.
+    """
+    a = dataclasses.replace(instrument_ions, ion=ion)
+
+    scene = _scene(a)
+    image = instrument_ions.image(scene, noise=False).outputs
+
+    assert np.all(a.image(scene, noise=False).outputs == image)
+
+    index = np.argmax(a.ion == ion[dict(ion=1)], axis="ion")
+
+    assert index["ion"].ndarray == 1
+
+    path = tmp_path / "instrument.h5"
+    a.matrices().save(path)
+    loaded = ctis.instruments.InstrumentMatrices.load(path)
+
+    assert np.all(loaded.ion == ion)
+
+
+def test_ion_assigned() -> None:
+    """
+    Names assigned to an instrument which has assembled its matrices keep
+    the matrices, and are checked all the same: wrong names are refused
+    whenever the matrices are asked for, in either precision, without
+    releasing those which are kept.
+    """
+    a = dataclasses.replace(instrument_ions)
+    operators = a._operators()
+
+    a.ion = names_ion
+
+    assert a._operators() is operators
+    assert a.matrices().ion is names_ion
+
+    a.ion = na.ScalarArray(np.array(["O 5", "O 5"]), axes="ion")
+
+    for dtype in (np.float64, np.float32):
+        with pytest.raises(ValueError, match="gives 'O 5' to more than one"):
+            a._operators(dtype)
+        with pytest.raises(ValueError, match="gives 'O 5' to more than one"):
+            a.matrices(dtype=dtype)
+
+    a.ion = names_ion
+
+    assert a._operators() is operators
