@@ -199,6 +199,20 @@ def test_save_channel_unsupported(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_save_ion_unsupported(tmp_path: pathlib.Path) -> None:
+    """
+    Names of the ions of a scene which has no axis of spectral lines cannot
+    be saved, and leave nothing behind.
+    """
+    ion = na.ScalarArray(np.array(["O 5", "Mg 10"]), axes="ion")
+    result = dataclasses.replace(_matrices_small(), ion=ion)
+
+    with pytest.raises(ValueError, match=r"`ion` has the axes \('ion',\)"):
+        result.save(tmp_path / "instrument.h5")
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_save_coordinates(tmp_path: pathlib.Path) -> None:
     """
     The coordinates are saved with every axis that they can vary along, each

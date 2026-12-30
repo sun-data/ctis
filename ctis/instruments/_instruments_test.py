@@ -5050,3 +5050,153 @@ def test_lines_invalid(kwargs: dict, error: type, match: str) -> None:
         a._lines
     with pytest.raises(error, match=match):
         a._operators()
+
+
+names_ion = na.ScalarArray(np.array(["O 5", "Mg 10"]), axes="ion")
+"""A name for each of the two ions of the instruments of these tests."""
+
+
+@pytest.mark.parametrize(
+    argnames="a",
+    argvalues=[
+        instrument_ions,
+        _instrument_optika_ions(),
+        instrument_tied,
+        _instrument_optika_tied(),
+    ],
+    ids=["ideal, ions", "optika, ions", "ideal, lines", "optika, lines"],
+)
+def test_ion(a: ctis.instruments.AbstractLinearInstrument) -> None:
+    """
+    The names of the ions are kept by the instrument, which computes the
+    same with them as without, and an ion is found by its name.
+    """
+    assert a.ion is None
+
+    named = dataclasses.replace(a, ion=names_ion)
+
+    assert named.ion is names_ion
+
+    scene = _scene(a)
+    image = a.image(scene, noise=False).outputs
+    backprojected = a.backproject(image).outputs
+
+    assert np.all(named.image(scene, noise=False).outputs == image)
+    assert np.all(named.backproject(image).outputs == backprojected)
+    assert named._operators() is not None
+
+    index = np.argmax(named.ion == "Mg 10", axis=named.axis_ion)
+
+    assert index["ion"].ndarray == 1
+    assert backprojected[index].shape == {
+        ax: num for ax, num in backprojected.shape.items() if ax != "ion"
+    }
+
+
+@pytest.mark.parametrize(
+    argnames="a,ion,error,match",
+    argvalues=[
+        (
+            instrument_ideal,
+            na.ScalarArray(np.array(["O 5"]), axes="ion"),
+            ValueError,
+            "`axis_ion` is not given",
+        ),
+        (
+            instrument_ions,
+            ["O 5", "Mg 10"],
+            TypeError,
+            "`ion` should be a named array",
+        ),
+        (
+            instrument_ions,
+            na.ScalarArray(np.array(["O 5", "Mg 10"]), axes="line"),
+            ValueError,
+            "`ion` should have the one axis 'ion', with 2 elements",
+        ),
+        (
+            instrument_ions,
+            na.ScalarArray(np.array(["O 5", "Mg 10", "He 1"]), axes="ion"),
+            ValueError,
+            "`ion` should have the one axis 'ion', with 2 elements",
+        ),
+        (
+            instrument_ions,
+            na.ScalarArray(np.array(["O 5", "O 5"]), axes="ion"),
+            ValueError,
+            "gives 'O 5' to more than one",
+        ),
+        (
+            _instrument_optika_tied(),
+            na.ScalarArray(np.array(["O 5", "O 5"]), axes="ion"),
+            ValueError,
+            "gives 'O 5' to more than one",
+        ),
+    ],
+    ids=[
+        "no axis of ions",
+        "not a named array",
+        "another axis",
+        "another length",
+        "a name twice",
+        "a name twice, optika",
+    ],
+)
+def test_ion_invalid(
+    a: ctis.instruments.AbstractLinearInstrument,
+    ion: Any,
+    error: type,
+    match: str,
+) -> None:
+    """
+    Names which do not name each ion of the scene once are refused, with an
+    error which says why, whichever method of the instrument is called.
+    """
+    scene = _scene(a)
+    image = a.image(scene, noise=False)
+
+    a = dataclasses.replace(a, ion=ion)
+
+    with pytest.raises(error, match=match):
+        a.image(scene, noise=False)
+    with pytest.raises(error, match=match):
+        a.backproject(image.outputs)
+    with pytest.raises(error, match=match):
+        a._operators()
+
+
+def test_matrices_ion(tmp_path: pathlib.Path) -> None:
+    """
+    The names of the ions are exported with the matrices, saved with them,
+    and read back as the named array they were, and an instrument which
+    names no ion saves a file without them.
+    """
+    path = tmp_path / "instrument.h5"
+
+    result = dataclasses.replace(instrument_ions, ion=names_ion).matrices()
+
+    assert result.ion is names_ion
+
+    result.save(path)
+
+    with h5py.File(path, "r") as file:
+        dataset = file["coordinates/ion"]
+        assert h5py.check_string_dtype(dataset.dtype) is not None
+        assert list(dataset.attrs["axes"]) == list(result.shape_line)
+
+    loaded = ctis.instruments.InstrumentMatrices.load(path)
+
+    assert isinstance(loaded.ion, na.ScalarArray)
+    assert loaded.ion.axes == ("ion",)
+    assert np.all(loaded.ion == names_ion)
+
+    result = instrument_ions.matrices()
+
+    assert result.ion is None
+
+    result.save(path)
+
+    with h5py.File(path, "r") as file:
+        assert "coordinates/ion" not in file
+
+    assert ctis.instruments.InstrumentMatrices.load(path).ion is None

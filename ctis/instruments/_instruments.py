@@ -488,6 +488,18 @@ class AbstractInstrument(
 
     @property
     @abc.abstractmethod
+    def ion(self) -> None | na.AbstractScalar:
+        """
+        Human-readable name of each ion of the scene, along
+        :attr:`axis_ion`, or :obj:`None` if the ions are not named.
+
+        The names change nothing which the instrument computes.
+        They say which ion each element of a scene is along
+        :attr:`axis_ion`, so no two ions have the same name.
+        """
+
+    @property
+    @abc.abstractmethod
     def axis_line(self) -> None | str:
         """
         The logical axis of :attr:`wavelength_line` and :attr:`ratio_line`
@@ -905,6 +917,9 @@ class AbstractInstrument(
         each of them, which names the axis, before anything is computed
         along it.
 
+        The names of the ions, :attr:`ion`, are checked here as well, by
+        :meth:`_check_ion`, once the axes are known to be right.
+
         Raises
         ------
         ValueError
@@ -956,6 +971,60 @@ class AbstractInstrument(
 
         if messages:
             raise ValueError(" ".join(messages))
+
+        self._check_ion()
+
+    def _check_ion(self) -> None:
+        """
+        Check the names of the ions of the scene, :attr:`ion`, if they are
+        given: one name for each ion, along :attr:`axis_ion`, and no name
+        given to two ions.
+
+        :meth:`_check_axes` calls this, so an instrument whose ions are
+        named wrongly says so from every method which takes a scene or
+        images, and when its matrices are assembled.
+
+        Raises
+        ------
+        TypeError
+            If the names are not a named array.
+        ValueError
+            If the scene has no axis of ions, if the names are not along
+            that axis alone, one for each ion, or if two ions have the same
+            name.
+        """
+        ion = self.ion
+        if ion is None:
+            return
+
+        axis_ion = self.axis_ion
+        if axis_ion is None:
+            raise ValueError(
+                "`ion` names the ions of the scene, but `axis_ion` is not given."
+            )
+
+        if not isinstance(ion, na.AbstractScalar):
+            raise TypeError(
+                f"`ion` should be a named array, whose axis says which ion "
+                f"each name is for, but it is a `{type(ion).__name__}`."
+            )
+
+        shape = na.shape(ion)
+        shape_ion = self._shape_ion
+        if shape != shape_ion:
+            raise ValueError(
+                f"`ion` should have the one axis {axis_ion!r}, with "
+                f"{shape_ion[axis_ion]} elements, one for each ion of the "
+                f"scene, but its shape is {shape}."
+            )
+
+        names = ion.explicit.ndarray.tolist()
+        repeated = sorted({repr(name) for name in names if names.count(name) > 1})
+        if repeated:
+            raise ValueError(
+                f"`ion` should give each ion of the scene a name of its own, "
+                f"but it gives {', '.join(repeated)} to more than one."
+            )
 
     def _values_scene(
         self,
@@ -2531,6 +2600,7 @@ class AbstractLinearInstrument(
             shape_line=dict(operators.shape_line),
             energy=energy,
             metadata=metadata,
+            ion=self.ion,
         )
 
 
@@ -2801,6 +2871,19 @@ class IdealInstrument(
     Assigning it keeps the matrices which this instrument has assembled, and
     the factors around them, but a new instrument, such as one which
     :func:`dataclasses.replace` makes, assembles its own.
+    """
+
+    ion: None | na.AbstractScalar = None
+    """
+    Human-readable name of each ion of the scene, along :attr:`axis_ion`,
+    or :obj:`None` (the default) if the ions are not named.
+
+    The names change nothing which this instrument computes.
+    They say which ion each element of a scene is along :attr:`axis_ion`,
+    such as each element of the solution of an inversion, so no two ions
+    have the same name.
+
+    Assigning them keeps the matrices which this instrument has assembled.
     """
 
     @property
@@ -3735,6 +3818,19 @@ class OptikaInstrument(
     Assigning it keeps the matrices which this instrument has assembled, and
     the factors around them, but a new instrument, such as one which
     :func:`dataclasses.replace` makes, assembles its own.
+    """
+
+    ion: None | na.AbstractScalar = None
+    """
+    Human-readable name of each ion of the scene, along :attr:`axis_ion`,
+    or :obj:`None` (the default) if the ions are not named.
+
+    The names change nothing which this instrument computes.
+    They say which ion each element of a scene is along :attr:`axis_ion`,
+    such as each element of the solution of an inversion, so no two ions
+    have the same name.
+
+    Assigning them keeps the matrices which this instrument has assembled.
     """
 
     @property
