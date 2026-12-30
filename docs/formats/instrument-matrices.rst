@@ -179,6 +179,10 @@ The other arrays are datasets, with two attributes:
     * - ``/coordinates/channel``
       - The name of each channel, as strings or numbers, with the axes of
         the channels.
+    * - ``/coordinates/ion``
+      - The name of each ion of the scene, as strings or numbers, with the
+        axis of the spectral lines, if the instrument names its ions.
+        A file can leave it out.
     * - ``/metadata``
       - Attributes which say what the matrices were computed from: the class
         of the instrument, when they were computed, the version of

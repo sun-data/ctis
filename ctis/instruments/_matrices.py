@@ -730,6 +730,12 @@ class InstrumentMatrices:
     is saved with the matrices.
     """
 
+    ion: None | na.AbstractScalar = None
+    """
+    The name of each ion of the scene, along the axis of
+    :attr:`shape_line`, or :obj:`None` if the ions are not named.
+    """
+
     unit_energy: ClassVar[u.UnitBase] = Operators.unit_energy
     """The unit of :attr:`energy`."""
 
@@ -953,13 +959,14 @@ class InstrumentMatrices:
         Raises
         ------
         TypeError
-            If the coordinates or the names of the channels are not arrays of
-            scalars or of strings.
+            If the coordinates, the names of the channels or the names of
+            the ions are not arrays of scalars or of strings.
         ValueError
             If they have an axis which is not one of those of the channels
             and of the scene, for the coordinates of the scene, of those of
-            the images, for those of the sensor, or of those of the
-            channels, for their names.
+            the images, for those of the sensor, of those of the channels,
+            for their names, or the axis of the spectral lines, for the
+            names of the ions.
         """
         shape_channel = self.shape_channel
         shape_scene = self.shape_scene
@@ -968,8 +975,8 @@ class InstrumentMatrices:
         axes_images = tuple(self.shape_images)
         axes_voxels = tuple(shape_channel | shape_scene)
 
-        # the coordinates and the names of the channels are converted, and
-        # checked, before anything is written
+        # the coordinates and the names of the channels and of the ions are
+        # converted, and checked, before anything is written
         coordinates = self.coordinates_scene
         sensor = self.position_sensor
         named = {
@@ -980,6 +987,8 @@ class InstrumentMatrices:
             "sensor/y": (sensor.y, axes_images),
             "channel": (self.channel, axes_channel),
         }
+        if self.ion is not None:
+            named["ion"] = (self.ion, tuple(self.shape_line))
         named = {
             key: (*_aligned_named(a, axes=axes, name=key), axes)
             for key, (a, axes) in named.items()
@@ -1021,8 +1030,8 @@ class InstrumentMatrices:
             The file, which is replaced.
         named
             The values, the unit and the axes of each of the coordinates and
-            of the names of the channels, by their path in the group
-            ``coordinates``.
+            of the names of the channels and of the ions, by their path in
+            the group ``coordinates``.
         axes_images
             The axes of the images.
         axes_voxels
@@ -1142,6 +1151,10 @@ class InstrumentMatrices:
             if "energy" in file:
                 energy, _, _ = _read(file["energy"])
 
+            ion = None
+            if "coordinates/ion" in file:
+                ion = _read_named(file["coordinates/ion"])
+
             scene = file["coordinates/scene"]
             sensor = file["coordinates/sensor"]
 
@@ -1171,4 +1184,5 @@ class InstrumentMatrices:
                 shape_line=_shape(attrs, "line"),
                 energy=energy,
                 metadata={k: str(v) for k, v in file["metadata"].attrs.items()},
+                ion=ion,
             )
