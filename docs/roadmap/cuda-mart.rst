@@ -25,9 +25,11 @@ The production grid of ESIS needs about 48.5 GB,
 which an 80 GB GPU holds and the 24 GB one of the workstation does not,
 but which fits well within the 128 GB of its host,
 so the host is where the product can be made and checked today.
-The charge diffusion of the sensor, applied beside the matrix, follows with optika 4.0.
+The charge diffusion of the sensor is applied beside the matrix on the host,
+from optika 4.0, which ctis needs from then on.
 The same matrices can also be exported, for collaborators whose codes are not ctis,
-as :mod:`scipy` arrays in an HDF5 file;
+as :mod:`scipy` arrays in an HDF5 file,
+with the blur of the sensor folded into them;
 see :doc:`../formats/instrument-matrices`.
 
 Frame 15 of the flight has now been inverted on the host at production,
@@ -169,7 +171,7 @@ Where things stand
         instead of 28.1 s
     * - Sensor kernels, with charge diffusion
       - `optika #255 <https://github.com/sun-data/optika/pull/255>`__, for optika 4.0
-      - Draft, unchanged since 2026-10-22
+      - Released in 4.0.0 on 2026-12-30
       - The blur of the noise-free sensor as a kernel per wavelength,
         its exact and scaled transposes, and a variance kernel for the noise model
     * - Level-4 GPU MART scripts
@@ -501,10 +503,13 @@ which every gate compares against.
   Tempest keeps a ratio for each wavelength,
   which needs a second product in every iteration.
   In M9, from optika 4.0, the sensor publishes kernels,
-  and the variance of a line is its variance kernel convolved with its photon image:
-  still one product, and one more convolution for each line.
-  The variance kernel starts as the variance-to-mean ratio times the kernel
-  and can become exact later behind the same interface.
+  and the variance of a line is its variance kernel convolved with its photon image.
+  The variance kernel of optika 4.0 is the variance-to-mean ratio times the kernel,
+  so the variance of a line is its blurred image times its ratio:
+  still one product, and the one blur which the image needs.
+  A variance kernel of another shape would take one more convolution for each line.
+  The noise of neighboring pixels is correlated by the diffusion,
+  which the variance of each pixel alone does not hold.
 - **Streaming two-pass assembly at ESIS scale.**
   The production weights are 35 to 53 GB on the device,
   more than any GPU holds beside the matrix,
@@ -547,6 +552,24 @@ which every gate compares against.
   The sensor supplies both of its transposes, as the ``Regridder`` does:
   the exact one for gradient inverters and the scaled one for MART.
   An optical PSF of ESIS, if one is added, goes the same way.
+  On the host this is built.
+  The instrument asks the sensor for the kernel of each wavelength,
+  divides it by its sum, since the gain is already in the factor of each voxel,
+  and blurs each spectral line with the mean of the kernels of its wavelengths.
+  The scaled transpose is the correlation with the same kernel.
+  For a line of one wavelength, the images, their variance and the backprojection
+  are those of the per-wavelength model of :mod:`optika` to rounding.
+  An instrument whose kernel moves more than 0.2% of the signal of a pixel
+  within a line provides no matrices, as one whose variance-to-mean ratio strays does:
+  the e2v CCD97 does over a band of visible light 40 nm wide, where it moves 1.1%,
+  and across 0.2 nm in the extreme ultraviolet it moves under one part in a million.
+  The pixels which the instrument does not model are left out after the blur,
+  and before its transpose, so what the scene brings to them
+  is still spread into the pixels around them, as it is on the sensor.
+  A pixel which is left out because nothing lights it, as in the shadow of the storage mask,
+  therefore still lends light to its neighbors in the model,
+  about 15% of its own to the nearest column,
+  which esis can avoid by leaving out a column or two beyond the shadow.
 - **Pixels left out of the fit, around the matrices.**
   The mask over the storage region of each sensor of ESIS is slightly misaligned,
   and shades a strip of active columns at the short-wavelength edge of the sensor:
@@ -695,8 +718,11 @@ which esis measures and gives its instrument as ``where_sensor``.
 It no longer waits for esis #70,
 which holds the untied model on a base that esis #91 superseded,
 while the distributed product used the tied one.
-M9 is new: the charge diffusion of the sensor, which needs optika 4.0,
-is added once the product of tempest is reproduced without it.
+M9 is new: the charge diffusion of the sensor, which needs optika 4.0.
+Its host half was brought forward, ahead of the esis half of M8,
+and ctis needs optika 4.0 from then on,
+so M8 reproduces the product of tempest on optika 4.0,
+with the diffusion of the sensor turned off.
 
 Frame 15, inverted on the host with its lines untied,
 names more of what M8 must bring over from tempest:
@@ -826,8 +852,10 @@ At ESIS scale, where it cannot run, the standard is the product of tempest.
         On an 80 GB GPU, no slower than tempest,
         which ran them in about 10 minutes on an H100
     * - M9
-      - With ``diffusion=None`` on the material of the sensor, M8 unchanged;
-        with diffusion on, a science check
+      - With ``diffusion=None`` on the material of the sensor, no blur,
+        and the solutions of M8 at a fixed iteration count unchanged;
+        with diffusion on, the images of :mod:`optika` to rounding
+        for a line of one wavelength, and a science check
       - Two more launches an iteration on a GPU, and no stored weights
 
 The benchmark problems are the tutorial, the PSF tutorial and the 256 by 256 scene.
@@ -1600,21 +1628,49 @@ The rest are questions to settle before the milestone that needs them.
   The production grid has no room for both.
 - **Charge diffusion changes Level-4 (M9).**
   From optika 4.0, the noise-free model of a sensor includes charge diffusion,
-  so MART will also undo the diffusion blur,
+  so MART also undoes the diffusion blur,
   and Level-4 reconstructions will differ from those of tempest.
-  ctis allows only optika below 4, so nothing changes until ctis raises that cap.
-  M8 therefore reproduces tempest on optika 3, without diffusion,
-  and M9 adds it and checks the science.
-  optika 4.0 waits on a stack of four open pull requests, #244, #251, #255 and #256,
-  the last three drafts, and none has changed since 2026-10-22.
-- **Blurs beside the matrix are not in the export (M9).**
+  ctis needs optika 4.0 from M9 on, and supports nothing older.
+  M8 therefore reproduces tempest on optika 4.0 with ``diffusion=None``
+  on the material of the sensor, which blurs nothing.
+  Such a sensor is not that of optika 3 in its noise:
+  at 63 nm and -55 °C, at normal incidence, the variance-to-mean ratio of the e2v CCD97
+  is 3.80 without diffusion and 1.92 with it,
+  where optika 3 gave the sensors of ESIS about 1.99.
+  The update of MART does not use the variance, so the solution
+  after a given number of iterations is unchanged,
+  but the mean :math:`\chi^2`, and any stop which reads it, is not.
+  A first check of the science, on a scene of O V from IRIS
+  imaged by the Level-4 instrument of ESIS on a 120 arcsec field
+  with the noise of the sensor of optika 4.0.0,
+  found the blur worth having in the model:
+  stopped at a mean :math:`\chi^2` of one, the rms error of the cube
+  fell from 0.40 to 0.35 of its rms at active-region brightness
+  and from 0.45 to 0.42 at coronal-hole brightness,
+  with about the same noise and about twice the iterations.
+  A kernel 20% too narrow or too wide kept most of that.
+  Past that stop the model with the blur gains noise faster,
+  and at coronal-hole brightness it ends worse than the model without,
+  so a stop on :math:`\chi^2`, which ctis lacks, matters more with the blur.
+  The tied lines of ESIS and its production field are still to be checked.
+  optika 4.0.0 was released on 2026-12-30.
+- **Blurs beside the matrix are folded into the export (M9).**
   From M9 the forward model is the matrix followed by the blur of the sensor,
   which the matrix does not hold.
-  The export reads the matrices and the factors around them, and nothing else,
-  so it would leave the blur out without a word.
-  M9 therefore either makes ``matrices()`` refuse an instrument with such a blur,
-  or writes its kernels to the file, with the step which applies them,
-  as version 2 of its format.
+  The collaborators who read the export want one matrix which is the whole model,
+  as the format has given them so far,
+  so ``matrices()`` multiplies the blur into the matrices it gives:
+  the forward matrix gives the blurred signal,
+  and the backprojection starts with the transpose of the blur.
+  The format of the file does not change, and neither does any code which reads it.
+  The price is the size which the inverters avoid:
+  a voxel has an entry for every pixel which the blur spreads its light into,
+  so the matrices have several times the entries, 9 times on the small instrument of the tests,
+  and at production the 28 to 40 times estimated above, which nothing holds.
+  A grid coarse enough, or a field small enough, for the folded matrices to fit
+  is what an export of ESIS with its blur needs.
+  Writing the kernels to the file instead, with the step which applies them,
+  as version 2 of its format, stays open for a reader which can apply them.
   An optical PSF applied the same way needs the same.
 - **Exporting at ESIS scale.**
   The export folds the matrices with several arrays of 64-bit integers for each entry,

@@ -65,6 +65,18 @@ descent need, and which is the transpose of the forward matrix.
 It takes nothing from the pixels which the instrument does not model.
 A file can leave it out, see ``matrices(backward=False)``.
 
+A sensor whose charge diffuses blurs its images: the signal of a photon is
+shared between the pixel which absorbs it and the pixels around it.
+Both matrices hold that blur, so nothing else has to be applied.
+:math:`A x` is the blurred signal, and :math:`B` first spreads the signal of
+every pixel back over the pixels which its charge could have come from.
+A voxel then has an entry for every pixel which the blur spreads its light
+into, so the matrices of such an instrument have several times the entries
+of those of the same instrument without the blur, and up to as many times as
+the kernel of the blur has pixels, 81 for a kernel of 9 by 9.
+:mod:`ctis` itself applies the blur beside smaller matrices, which is why an
+instrument that it can invert may be too large to save this way.
+
 Flattening
 ----------
 

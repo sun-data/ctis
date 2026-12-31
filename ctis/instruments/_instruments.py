@@ -2338,6 +2338,18 @@ class AbstractLinearInstrument(
         `axes_sensor` and `axes_scene` give the order of the axes after
         them, for code which flattens its own arrays in another order.
 
+        If the sensor of this instrument blurs its images, as that of an
+        :class:`OptikaInstrument` whose charge diffuses does, the blur is
+        folded into both matrices, so that they are the whole model and
+        another code has nothing to apply beside them.
+        The inverters apply the blur beside their matrices instead, since a
+        voxel has an entry here for every pixel which the blur spreads its
+        light into: these matrices have several times the entries of those
+        which the inverters iterate on, and up to as many times as the
+        kernel of the blur has pixels, 81 for a kernel of 9 by 9.
+        An instrument which is inverted here can therefore be too large to
+        be expressed this way.
+
         If nothing has assembled the matrices of this instrument in `dtype`
         yet, this does, as an inversion would, and they are kept for the
         next one, in place of any kept in the other precision.
@@ -3649,6 +3661,22 @@ class OptikaInstrument(
     pixel, the instrument does not provide the matrices, and the inverters
     iterate on :meth:`image` and :meth:`backproject`, which is slower.
 
+    A sensor whose charge diffuses blurs its images: the signal of a photon
+    is shared between the pixel which absorbs it and the pixels around it.
+    The matrices do not hold that blur, which would multiply their entries
+    by about the number of pixels it reaches.
+    It is applied beside them instead: what the matrix of the forward model
+    brings to the pixels from each spectral line is blurred with one kernel
+    for the line, the mean over its wavelengths of the kernels which the
+    sensor gives, and the backprojection starts with the transpose of that
+    blur, so an inversion undoes the blur as far as the noise allows.
+    If the kernel of any wavelength of a line moves more than two parts in a
+    thousand of the signal of a pixel to other pixels than the kernel of the
+    line does, as the kernel of a wide band of visible light can, the
+    instrument does not provide the matrices either.
+    :meth:`~AbstractLinearInstrument.matrices` folds the blur into the
+    matrices which it gives other codes, which are that much larger.
+
     The matrices take a scene in photons, the unit that :meth:`backproject`
     gives by default.
     A first guess in units of energy, which :meth:`image` takes as well, is
@@ -3700,6 +3728,17 @@ class OptikaInstrument(
     It is also the furthest that the signal of the sensor for the energy of
     one photon can be from its signal for the photon, as a fraction of that
     signal, for the operators to take a scene in units of energy.
+    """
+
+    _tolerance_kernel: ClassVar[float] = 2e-3
+    """
+    The largest share of the signal of a pixel which the blur of the sensor
+    at any wavelength of a spectral line can put in other pixels than the
+    blur of the line does, for this instrument to provide operators.
+
+    The operators blur every wavelength of a line with one kernel, the mean
+    of the kernels of its wavelengths, so this is the largest share of the
+    light of a wavelength which they can misplace.
     """
 
     system: optika.systems.AbstractLinearSystem = dataclasses.MISSING
@@ -3821,6 +3860,14 @@ class OptikaInstrument(
     :math:`\chi^2`, as it leaves out any pixel without noise, and out of the
     correlation of the residual.
 
+    A sensor which blurs its images still spreads what the scene brings to
+    such a pixel into the pixels around it, as the sensor itself would:
+    the pixel is left out of the images after the blur, and of the
+    backprojection before the transpose of the blur.
+    Around pixels which are left out because no light reaches them, the
+    model therefore still has the light which it brings to them, and a
+    pixel or two more can be left out to keep that from the fit.
+
     It has the two axes of :attr:`axis_sensor_xy`, and those of
     :attr:`axis_channel` if it differs from one channel to another, and it
     is the same along any of those which it does not have.
@@ -3869,6 +3916,16 @@ class OptikaInstrument(
     def axis_sensor_xy(self) -> tuple[str, str]:
         axis_pixel = self.system.sensor.axis_pixel
         return (axis_pixel.x, axis_pixel.y)
+
+    @property
+    def _axis_kernel(self) -> tuple[str, str]:
+        """
+        The names which the axes of the blur of the sensor are asked for
+        under: the offsets along each of :attr:`axis_sensor_xy`, in order,
+        named after them so that they are no axes of anything else.
+        """
+        x, y = self.axis_sensor_xy
+        return (f"{x}_kernel", f"{y}_kernel")
 
     @property
     def coordinates_sensor(self) -> na.AbstractSpectralPositionalVectorArray:
@@ -3976,6 +4033,19 @@ class OptikaInstrument(
         Nor does one whose sensor responds differently from pixel to pixel,
         as one whose exposure time varies over it does, since the one pixel
         which is exposed then stands for no other.
+
+        The one pixel is taken to be lit like every pixel around it, so its
+        signal is that of a photon wherever the charge of the photon ends
+        up.
+        Where it ends up, the blur of the sensor, is asked of the sensor as
+        well: the kernel of each wavelength, which is divided by its sum,
+        since the signal of a photon is already in the factor of its voxel.
+        The operators blur each spectral line with one kernel, the mean of
+        those of its wavelengths, which is why an instrument whose kernel
+        strays further than :attr:`_tolerance_kernel` from that mean within
+        a line does not provide operators.
+        A sensor whose kernel is a single pixel does not blur, and its
+        factors have no kernel.
 
         The spatial axes of the scene can be named like the pixels of the
         sensor, as those of a scene on the grid of another instrument can,
@@ -4120,7 +4190,7 @@ class OptikaInstrument(
 
         # the photons a second, at each wavelength, which one unit of signal
         # in a pixel is taken for
-        absorbed = sensor.photons_absorbed(
+        absorbed = sensor.backproject(
             image=na.FunctionArray(
                 inputs=inputs,
                 outputs=ones[{axis_wavelength: 0}] * unit_images,
@@ -4130,11 +4200,23 @@ class OptikaInstrument(
             integrate=True,
         ).outputs
 
+        # the blur of the sensor at each wavelength: the share of the signal
+        # of a photon which is measured in the pixel at each offset from the
+        # one which absorbs it
+        axis_kernel = self._axis_kernel
+        kernel = sensor.kernel(
+            wavelength=inputs.wavelength.cell_centers(axis_wavelength),
+            axis_x=axis_kernel[0],
+            axis_y=axis_kernel[1],
+            direction=direction,
+        ).outputs
+        kernel = kernel / kernel.sum(axis_kernel)
+
         # a sensor which responds differently from pixel to pixel is left to
         # the named arrays as well, since the one pixel then stands for no
         # other
-        shape_exposed = na.shape_broadcasted(gain, vmr, absorbed)
-        if any(shape_exposed[ax] != 1 for ax in axis_pixel):
+        shape_exposed = na.shape_broadcasted(gain, vmr, absorbed, kernel)
+        if any(shape_exposed.get(ax, 1) != 1 for ax in axis_pixel):
             return "its sensor responds differently from pixel to pixel"
 
         # the axes of the one pixel are dropped, since they can be named like
@@ -4144,6 +4226,7 @@ class OptikaInstrument(
         gain = gain[index_pixel]
         vmr = vmr[index_pixel]
         absorbed = absorbed[index_pixel]
+        kernel = kernel[index_pixel]
 
         # the volume of the voxel of the scene which each voxel of a line
         # comes from
@@ -4174,16 +4257,25 @@ class OptikaInstrument(
             shape=shape_pixels,
             unit=unit_images,
         )
+        kwargs_kernel = dict(
+            a=kernel,
+            shape=shape_response | {ax: kernel.shape[ax] for ax in axis_kernel},
+            unit=u.dimensionless_unscaled,
+        )
 
         scale = aligned(**kwargs_scale)
         scale_backproject = aligned(**kwargs_scale_backproject)
         vmr = aligned(**kwargs_vmr)
         read_noise = aligned(**kwargs_read_noise)
+        kernel = aligned(**kwargs_kernel)
 
         # anything with other axes or units is left to the named arrays
         if read_noise is None:
             reason = unaligned(**kwargs_read_noise)
             return f"the read noise of its sensor {reason}"
+        if kernel is None:
+            reason = unaligned(**kwargs_kernel)
+            return f"the blur of its sensor {reason}"
         if scale is None or scale_backproject is None or vmr is None:
             reason = unaligned(**kwargs_scale)
             reason = reason or unaligned(**kwargs_scale_backproject)
@@ -4212,6 +4304,22 @@ class OptikaInstrument(
 
         vmr = middle.reshape(middle.shape[:axis])
 
+        # one blur for all the wavelengths of a line, the mean of theirs,
+        # which is that of each of them to within the tolerance, or none for
+        # a sensor which measures the signal of a photon in one pixel
+        blur = kernel.mean(axis, keepdims=True)
+        moved = np.abs(kernel - blur).sum((~1, ~0)) / 2
+        if not np.all(moved <= self._tolerance_kernel):
+            return (
+                f"the blur of its sensor moves more than "
+                f"{100 * self._tolerance_kernel:.2g}% of the signal of a pixel to "
+                f"other pixels across the wavelengths of a line"
+            )
+
+        kernel = None
+        if blur.shape[~1:] != (1, 1):
+            kernel = blur.reshape(blur.shape[:axis] + blur.shape[~1:])
+
         # the response of the sensor is in the factor of every voxel
         gain = np.ones((1,) * axis)
 
@@ -4225,6 +4333,7 @@ class OptikaInstrument(
             vmr=vmr.astype(dtype),
             variance_read=np.square(read_noise).astype(dtype),
             energy=energy,
+            kernel=kernel,
             unit_scene=unit_scene,
             unit_images=unit_images,
         )
@@ -4455,7 +4564,7 @@ class OptikaInstrument(
         unit_images = na.unit_normalized(exposed)
 
         signal = ones[{axis_wavelength: 0}] if integrate else ones
-        absorbed = sensor.photons_absorbed(
+        absorbed = sensor.backproject(
             image=na.FunctionArray(inputs=inputs, outputs=signal * unit_images),
             direction=system.direction,
             axis_wavelength=axis_wavelength,

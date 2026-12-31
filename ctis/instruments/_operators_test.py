@@ -1,6 +1,7 @@
 from typing import Any, Callable
 import pytest
 import numpy as np
+import scipy.ndimage
 import astropy.units as u
 import named_arrays as na
 import regridding
@@ -640,22 +641,167 @@ def test__combine(combine: Callable) -> None:
     )
 
 
+def _kernel_lopsided(rng: np.random.Generator) -> np.ndarray:
+    """
+    A blur for each of two channels and three spectral lines, which is not
+    symmetric, reaches further along one axis of the sensor than along the
+    other, and sends nothing to one of its offsets.
+
+    Parameters
+    ----------
+    rng
+        The generator of its random shares.
+    """
+    kernel = rng.uniform(0, 1, size=(2, 3, 3, 5))
+    kernel[0, 0, 0, 0] = 0
+    return kernel
+
+
+def _blurred_scipy(
+    values: np.ndarray,
+    kernel: np.ndarray,
+    shape_sensor: tuple[int, int],
+    transpose: bool,
+) -> np.ndarray:
+    """
+    What :func:`ctis.instruments._operators._blur` should give, computed
+    with :mod:`scipy`: the convolution of the image of each channel, line
+    and frame with its kernel, with nothing beyond the edges of the sensor,
+    or their correlation, which is the transpose of that.
+
+    Parameters
+    ----------
+    values
+        What every pixel holds, for each channel, line, pixel and frame,
+        with a single line if every line holds the same.
+    kernel
+        The blur, for each channel and line.
+    shape_sensor
+        The number of pixels along each spatial axis of the sensor.
+    transpose
+        Whether to give the transpose of the blur.
+    """
+    num_channel, num_line = kernel.shape[:2]
+    num_frame = values.shape[~0]
+    filtered = scipy.ndimage.correlate if transpose else scipy.ndimage.convolve
+
+    result = np.empty((num_channel, num_line, values.shape[2], num_frame))
+    for c in range(num_channel):
+        for line in range(num_line):
+            source = line if values.shape[1] > 1 else 0
+            for f in range(num_frame):
+                image = values[c, source, :, f].reshape(shape_sensor)
+                image = filtered(image, kernel[c, line], mode="constant", cval=0)
+                result[c, line, :, f] = image.reshape(-1)
+
+    return result
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("num_source", [3, 1])
+@pytest.mark.parametrize(
+    argnames="blur",
+    argvalues=[_operators._blur, _operators._blur.py_func],
+    ids=["compiled", "python"],
+)
+def test__blur(blur: Callable, num_source: int, transpose: bool) -> None:
+    """
+    The kernel gives every pixel what the pixels around it send there, which
+    is the convolution of the image of each channel, line and frame with the
+    blur of that channel and line, with nothing beyond the edges of the
+    sensor, and its transpose is their correlation.
+    A single line is blurred with the kernel of every line.
+    """
+    rng = np.random.default_rng(0)
+    shape_sensor = (7, 5)
+    num_pixel = shape_sensor[0] * shape_sensor[1]
+    num_frame = 2
+
+    kernel = _kernel_lopsided(rng)
+    num_channel, num_line = kernel.shape[:2]
+    values = rng.uniform(-1, 2, size=(num_channel, num_source, num_pixel, num_frame))
+
+    result = np.full((num_channel, num_line, num_pixel, num_frame), np.nan)
+
+    blur(values, kernel, shape_sensor[1], transpose, result)
+
+    expected = _blurred_scipy(values, kernel, shape_sensor, transpose)
+
+    assert np.allclose(result, expected, rtol=1e-13, atol=1e-13)
+
+    # the two differ, since the blur is not symmetric
+    other = _blurred_scipy(values, kernel, shape_sensor, not transpose)
+    assert not np.allclose(result, other, rtol=1e-3)
+
+
+def test__blur_adjoint() -> None:
+    """
+    The transpose of the blur is its adjoint: the two give the same inner
+    product, whichever of two images is blurred.
+    """
+    rng = np.random.default_rng(0)
+    shape_sensor = (7, 5)
+    num_pixel = shape_sensor[0] * shape_sensor[1]
+
+    kernel = _kernel_lopsided(rng)
+    shape = kernel.shape[:2] + (num_pixel, 2)
+    a = rng.uniform(0, 1, size=shape)
+    b = rng.uniform(0, 1, size=shape)
+
+    blurred = np.empty(shape)
+    transposed = np.empty(shape)
+    _operators._blur(a, kernel, shape_sensor[1], False, blurred)
+    _operators._blur(b, kernel, shape_sensor[1], True, transposed)
+
+    assert np.isclose((blurred * b).sum(), (a * transposed).sum(), rtol=1e-13)
+
+
+def test__blur_precision() -> None:
+    """
+    Images in single precision are blurred into single precision, from sums
+    in double precision, and no pixel is spread into from another channel,
+    line or frame.
+    """
+    rng = np.random.default_rng(0)
+    shape_sensor = (7, 5)
+    num_pixel = shape_sensor[0] * shape_sensor[1]
+
+    kernel = _kernel_lopsided(rng)
+    shape = kernel.shape[:2] + (num_pixel, 2)
+    values = rng.uniform(0, 1, size=shape).astype(np.float32)
+    values[1, 2, :, 0] = 0
+
+    result = np.empty(shape, dtype=np.float32)
+    _operators._blur(values, kernel, shape_sensor[1], False, result)
+
+    expected = _blurred_scipy(values.astype(float), kernel, shape_sensor, False)
+
+    assert np.all(result[1, 2, :, 0] == 0)
+    assert np.allclose(result, expected, rtol=1e-6, atol=1e-6)
+    assert np.array_equal(result, expected.astype(np.float32))
+
+
+@pytest.mark.parametrize("blurred", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize(
     argnames="snr_squared",
     argvalues=[_operators._snr_squared, _operators._snr_squared.py_func],
     ids=["compiled", "python"],
 )
-def test__snr_squared(snr_squared: Callable, masked: bool) -> None:
+def test__snr_squared(snr_squared: Callable, masked: bool, blurred: bool) -> None:
     """
     The kernel sums each row of the matrix over the voxels of one pixel of
     the scene, which gives what that pixel alone brings to a pixel of the
     sensor, and adds the square of its signal over the variance of its noise
     to the result, unless it brings nothing, the pixel has no noise, or the
     instrument does not model the pixel.
+    A sensor which blurs measures, in each pixel, the rows of the pixels
+    around it, each times the share which it spreads there, those of the
+    pixels which the instrument does not model included.
     """
     rng = np.random.default_rng(0)
-    num_channel, num_line, num_pixel = 2, 2, 5
+    shape_sensor = (2, 3)
+    num_channel, num_line, num_pixel = 2, 3, 6
     num_spectral, num_xy, num_frame = 6, 4, 2
     num_row = num_channel * num_line * num_pixel
     num_voxel = num_channel * num_spectral * num_xy
@@ -684,6 +830,11 @@ def test__snr_squared(snr_squared: Callable, masked: bool) -> None:
         where[1, 1:3] = False
         where[0, 4] = False
 
+    # the blur of each channel and each line, or none
+    kernel = np.ones((num_channel, num_line, 1, 1))
+    if blurred:
+        kernel = _kernel_lopsided(rng)
+
     result = np.full((num_channel, num_line, num_xy, num_frame), 0.5)
 
     snr_squared(
@@ -695,6 +846,8 @@ def test__snr_squared(snr_squared: Callable, masked: bool) -> None:
         gain_variance,
         variance_read,
         where,
+        kernel,
+        shape_sensor[1],
         result,
     )
 
@@ -703,6 +856,12 @@ def test__snr_squared(snr_squared: Callable, masked: bool) -> None:
         matrix.reshape(num_channel, num_line, num_pixel, -1, num_xy),
         leaving.reshape(-1, num_xy, num_frame),
     )
+    alone = _blurred_scipy(
+        values=alone.reshape(num_channel, num_line, num_pixel, -1),
+        kernel=kernel,
+        shape_sensor=shape_sensor,
+        transpose=False,
+    ).reshape(alone.shape)
     signal = gain[..., np.newaxis, np.newaxis, np.newaxis] * alone
     variance = gain_variance[..., np.newaxis, np.newaxis, np.newaxis] * alone
     variance = variance + variance_read[:, np.newaxis, :, np.newaxis, np.newaxis]

@@ -3313,6 +3313,26 @@ def test_matrices_axes_grid() -> None:
         assert np.array_equal(matrix.indices, matrix_expected.indices)
 
 
+def _ccd97(
+    diffusion: bool = False,
+) -> optika.sensors.materials.AbstractSensorMaterial:
+    """
+    The e2v CCD97 of :mod:`optika`, a real sensor, whose signal for each
+    photon varies with wavelength.
+
+    Parameters
+    ----------
+    diffusion
+        Whether its charge diffuses into the pixels around the one which
+        absorbs a photon, as it does in :mod:`optika`, which blurs its
+        images with a kernel that varies with wavelength too.
+    """
+    material = optika.sensors.materials.e2v_ccd97()
+    if not diffusion:
+        material = dataclasses.replace(material, diffusion=None)
+    return material
+
+
 def _instrument_optika(
     wavelength: u.Quantity = [530, 570] * u.nm,
     material: None | optika.sensors.materials.AbstractSensorMaterial = None,
@@ -3320,6 +3340,7 @@ def _instrument_optika(
     ions: None | u.Quantity = None,
     axis_field: tuple[str, str] = ("scene_x", "scene_y"),
     stretched: bool = False,
+    num_wavelength: int = 3,
 ) -> ctis.instruments.OptikaInstrument:
     """
     A small instrument on a linear system of :mod:`optika`, with three
@@ -3344,11 +3365,21 @@ def _instrument_optika(
     stretched
         Whether the cells of the scene grow across the field, so that
         their volumes differ, as those of an observation can.
+    num_wavelength
+        The number of wavelengths of the band, or of each spectral line.
+        The matrices of an instrument blur every wavelength of a line with
+        one kernel, so they give the images of a sensor which blurs to
+        within rounding only if the line has one wavelength.
     """
     wavelength_min, wavelength_max = wavelength
 
     # the wavelengths of the scene, and the band which holds all of them
-    band = na.linspace(wavelength_min, wavelength_max, axis="wavelength", num=4)
+    band = na.linspace(
+        start=wavelength_min,
+        stop=wavelength_max,
+        axis="wavelength",
+        num=num_wavelength + 1,
+    )
     axis_ion = None
     if ions is not None:
         axis_ion = "ion"
@@ -3444,15 +3475,25 @@ def _instrument_optika(
     argnames="a",
     argvalues=[
         _instrument_optika(),
-        _instrument_optika(material=optika.sensors.materials.e2v_ccd97()),
+        _instrument_optika(material=_ccd97()),
         _instrument_optika(
-            material=optika.sensors.materials.e2v_ccd97(),
+            material=_ccd97(),
             ions=[0, 60] * u.nm,
         ),
         _instrument_optika(
-            material=optika.sensors.materials.e2v_ccd97(),
+            material=_ccd97(),
             axis_field=("sensor_x", "sensor_y"),
             stretched=True,
+        ),
+        _instrument_optika(
+            material=_ccd97(diffusion=True),
+            num_wavelength=1,
+        ),
+        _instrument_optika(
+            material=_ccd97(diffusion=True),
+            ions=[0, 60] * u.nm,
+            vignetted=True,
+            num_wavelength=1,
         ),
     ],
     ids=[
@@ -3460,6 +3501,8 @@ def _instrument_optika(
         "sensor whose gain varies",
         "two ions",
         "scene named like the pixels",
+        "sensor which blurs",
+        "two ions, sensor which blurs",
     ],
 )
 class TestOptikaInstrument(
@@ -3469,7 +3512,25 @@ class TestOptikaInstrument(
         self,
         a: ctis.instruments.OptikaInstrument,
     ) -> None:
-        assert a._operators() is not None
+        operators = a._operators()
+
+        assert operators is not None
+
+        # the operators blur their images if the charge of the sensor
+        # diffuses, with a kernel for each line which spreads the signal of
+        # a pixel without changing its total
+        material = a.system.sensor.material
+        kernel = operators.kernel
+        if getattr(material, "diffusion", None) is None:
+            assert kernel is None
+        else:
+            num_axis = len(operators.shape_channel) + len(operators.shape_line)
+            assert kernel.ndim == num_axis + 2
+            assert kernel.shape[~1] > 1
+            assert kernel.shape[~1] == kernel.shape[~0]
+            assert np.all(kernel >= 0)
+            assert np.allclose(kernel.sum((~1, ~0)), 1, rtol=1e-12, atol=0)
+
         super().test__operators(a)
 
     def test__operators_energy(
@@ -3497,7 +3558,7 @@ class TestOptikaInstrument(
 
         assert energy.shape == dims_energy + (1,)
         assert energy.dtype == operators.dtype
-        assert np.ptp(energy) > 0
+        assert energy.size == 1 or np.ptp(energy) > 0
 
         rng = np.random.default_rng(0)
         scene = rng.uniform(1, 2, size=dims_scene)
@@ -3618,12 +3679,13 @@ def test_optika_operators_line() -> None:
     a thousand, more than the tolerance, but strays from the middle of its
     range by half of that, which is within it.
     The operators take the middle for the whole line: their images are
-    those of the instrument, and their variance is within the tolerance of
-    its own.
+    those of the instrument, to within what one blur of the sensor for the
+    line misplaces, see :func:`test_optika_operators_blur_line`, and their
+    variance is within the tolerance of its own.
     """
     a = _instrument_optika(
         wavelength=[62.9, 63.1] * u.nm,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(diffusion=True),
     )
     operators = a._operators()
 
@@ -3662,7 +3724,7 @@ def test_optika_operators_line() -> None:
     variance = variance[..., 0]
 
     assert images.sum() > 0
-    assert np.allclose(images, nominal, rtol=1e-10, atol=1e-10 * nominal.max())
+    assert np.allclose(images, nominal, rtol=1e-6, atol=1e-6 * nominal.max())
 
     lit = nominal > 1e-3 * nominal.max()
     error = np.abs(variance[lit] / variance_expected[lit] - 1)
@@ -3679,12 +3741,313 @@ def test_optika_operators_band() -> None:
     """
     a = _instrument_optika(
         wavelength=[58, 63] * u.nm,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(),
     )
 
     assert a._operators() is None
     assert a._operators(np.float32) is None
     assert "strays further than 0.2% from the middle" in a._operators_reason()
+
+
+def test_optika_operators_blur_band() -> None:
+    """
+    Across a band of visible light, photons are absorbed at depths which
+    change with their wavelength, and so does how far their charge
+    diffuses: the blur of the sensor changes by more than the operators can
+    express with one kernel, so the instrument provides none, and is left to
+    its own methods.
+    """
+    a = _instrument_optika(material=_ccd97(diffusion=True))
+
+    reason = (
+        "the blur of its sensor moves more than 0.2% of the signal of a pixel to "
+        "other pixels across the wavelengths of a line"
+    )
+
+    assert a._operators() is None
+    assert a._operators(np.float32) is None
+    assert a._operators_reason() == reason
+
+    # its methods blur each wavelength with its own kernel
+    image = a.image(_scene(a), noise=False).outputs
+    sharp = dataclasses.replace(
+        a,
+        system=dataclasses.replace(
+            a.system,
+            sensor=dataclasses.replace(a.system.sensor, material=_ccd97()),
+        ),
+    )
+    image_sharp = sharp.image(_scene(sharp), noise=False).outputs
+
+    assert sharp._operators() is not None
+    assert np.isclose(image.sum().ndarray, image_sharp.sum().ndarray, rtol=1e-5)
+    assert image.max() < 0.95 * image_sharp.max()
+
+
+def test_optika_operators_blur_line() -> None:
+    """
+    Across one spectral line in the extreme ultraviolet, every photon is
+    absorbed at the surface of the sensor, so its blur hardly changes.
+    The operators blur the line with one kernel, the mean of those of its
+    wavelengths, each divided by its sum, and their images are those of the
+    instrument to within the share of the signal which that misplaces.
+    """
+    a = _instrument_optika(
+        wavelength=[62.9, 63.1] * u.nm,
+        material=_ccd97(diffusion=True),
+    )
+    operators = a._operators()
+
+    assert operators is not None
+
+    # the kernel of each wavelength, as the sensor gives it
+    axis_kernel = ("kernel_x", "kernel_y")
+    wavelength = a.coordinates_scene.wavelength.cell_centers("wavelength")
+    kernel = a.system.sensor.kernel(
+        wavelength=wavelength,
+        axis_x=axis_kernel[0],
+        axis_y=axis_kernel[1],
+        direction=a.system.direction,
+    ).outputs
+    kernel = kernel / kernel.sum(axis_kernel)
+    kernel = kernel.ndarray_aligned(("wavelength",) + axis_kernel)
+    kernel = kernel.to_value(u.dimensionless_unscaled)
+
+    mean = kernel.mean(0)
+    moved = np.abs(kernel - mean).sum((1, 2)) / 2
+
+    assert kernel.shape[0] == operators.shape_scene["wavelength"]
+    assert operators.kernel.shape == (1,) + mean.shape
+    assert np.allclose(operators.kernel[0], mean, rtol=1e-12, atol=0)
+    assert 0 < moved.max() < a._tolerance_kernel
+
+    shape_scene = operators.shape_scene
+    shape_images = operators.shape_images
+
+    rng = np.random.default_rng(0)
+    scene = rng.uniform(1, 2, size=tuple(shape_scene.values()))
+
+    expected = a.image(
+        scene=na.ScalarArray(scene << operators.unit_scene, axes=tuple(shape_scene)),
+        noise=False,
+    ).outputs
+    expected = expected.ndarray_aligned(tuple(shape_images))
+    expected = expected.to_value(operators.unit_images)
+
+    images, _ = operators.image(scene[..., np.newaxis])
+    images = images[..., 0]
+
+    error = np.abs(images - expected).max() / expected.max()
+
+    assert images.sum() > 0
+    assert error < 2 * moved.max()
+    assert error > 1e-12
+
+
+def test_optika_operators_blur_axis() -> None:
+    """
+    An instrument whose sensor has a blur with an axis of its own, here a
+    depletion region for each of two times, provides no operators, and
+    names the axis.
+    """
+    material = _ccd97(diffusion=True)
+    diffusion = material.diffusion
+    diffusion = dataclasses.replace(
+        diffusion,
+        thickness_depletion=diffusion.thickness_depletion
+        * na.ScalarArray(np.array([1.0, 1.1]), axes="time"),
+    )
+    a = _instrument_optika(
+        material=dataclasses.replace(material, diffusion=diffusion),
+        num_wavelength=1,
+    )
+
+    assert a._operators() is None
+    assert "the blur of its sensor has the axis 'time'" in a._operators_reason()
+
+
+def test_optika_operators_blur_assigned() -> None:
+    """
+    The blur follows the sensor: an instrument which is assigned a sensor
+    whose charge diffuses blurs with the kernel of that sensor from then on,
+    on the matrices which it had, and one which is assigned a sensor whose
+    charge does not diffuse stops blurring.
+    """
+    a = _instrument_optika(material=_ccd97(), num_wavelength=1)
+    system = a.system
+
+    operators = a._operators()
+
+    assert operators.kernel is None
+
+    sensor = dataclasses.replace(system.sensor, material=_ccd97(diffusion=True))
+    a.system = dataclasses.replace(system, sensor=sensor)
+
+    operators_new = a._operators()
+
+    assert operators_new is not operators
+    assert operators_new.forward is operators.forward
+    assert operators_new.backward is operators.backward
+    assert operators_new.kernel is not None
+    TestOptikaInstrument().test__operators(a)
+
+    a.system = system
+
+    assert a._operators().forward is operators.forward
+    assert a._operators().kernel is None
+    TestOptikaInstrument().test__operators(a)
+
+
+def test_operators_blur() -> None:
+    """
+    Operators which are given a blur apply it beside their matrices: what
+    the matrix of the forward model brings to the pixels from each line is
+    convolved with the kernel of that channel and line, before the pixels
+    which the instrument does not model are left out, and the
+    backprojection starts with the correlation of the images with each
+    kernel, after those pixels are left out.
+    The matrices which other codes are given hold the same blur, and the
+    signal-to-noise ratio is that of the blurred images of each pixel of
+    the scene alone.
+
+    The blur here is not symmetric, reaches further along one axis of the
+    sensor than along the other, and differs for every channel and line, so
+    that a kernel which is flipped, turned or given to another line is
+    told from the right one.
+    """
+    a = _instrument_optika(ions=[0, 60] * u.nm)
+    sharp = a._operators()
+
+    rng = np.random.default_rng(0)
+
+    dims_channel = tuple(sharp.shape_channel.values())
+    dims_line = tuple(sharp.shape_line.values())
+    dims_scene = tuple(sharp.shape_scene.values())
+    dims_sensor = tuple(sharp.shape_sensor.values())
+    dims_images = dims_channel + dims_sensor
+    num_frame = 2
+
+    kernel = rng.uniform(0, 1, size=dims_channel + dims_line + (3, 5))
+    kernel[0, 0, 0, 0] = 0
+    kernel = kernel / kernel.sum((~1, ~0), keepdims=True)
+
+    # factors of the lines and of the pixels which all differ, and a fifth
+    # of the pixels left out
+    gain = rng.uniform(1, 2, size=dims_channel + dims_line)
+    vmr = rng.uniform(1, 2, size=dims_channel + dims_line)
+    variance_read = rng.uniform(1, 2, size=dims_images)
+    where = rng.uniform(size=dims_images) > 0.2
+
+    factors = dict(gain=gain, vmr=vmr, variance_read=variance_read)
+    plain = dataclasses.replace(sharp, **factors)
+    blurred = dataclasses.replace(plain, kernel=kernel, where=where)
+
+    def filtered(values: np.ndarray, transpose: bool) -> np.ndarray:
+        """
+        The images of each channel, line and frame, convolved with the
+        kernel of that channel and line, or correlated with it.
+        """
+        function = scipy.ndimage.correlate if transpose else scipy.ndimage.convolve
+        result = np.empty_like(values)
+        for index in np.ndindex(dims_channel + dims_line):
+            for f in range(values.shape[~0]):
+                result[index + (..., f)] = function(
+                    values[index + (..., f)],
+                    kernel[index],
+                    mode="constant",
+                    cval=0,
+                )
+        return result
+
+    modeled = where[:, np.newaxis, ..., np.newaxis]
+
+    # the forward model
+    scene = rng.uniform(1, 2, size=dims_scene + (num_frame,))
+
+    brought = np.where(modeled, filtered(plain.photons(scene), transpose=False), 0)
+    signal = (gain[..., np.newaxis, np.newaxis, np.newaxis] * brought).sum(1)
+    shot = ((gain * vmr)[..., np.newaxis, np.newaxis, np.newaxis] * brought).sum(1)
+    noise = np.where(where[..., np.newaxis], shot + variance_read[..., np.newaxis], 0)
+
+    images, variance = blurred.image(scene)
+
+    assert np.any(brought[~np.broadcast_to(modeled, brought.shape)] == 0)
+    assert np.allclose(blurred.photons(scene), brought, rtol=1e-12, atol=0)
+    assert np.allclose(images, signal, rtol=1e-12, atol=0)
+    assert np.allclose(variance, noise, rtol=1e-12, atol=0)
+
+    # the backprojection, of images which are not a number in the pixels
+    # that the instrument does not model
+    observed = rng.uniform(1, 2, size=dims_images + (num_frame,))
+    observed[~where] = np.nan
+
+    lines = np.where(where[..., np.newaxis], observed, 0)
+    lines = np.broadcast_to(lines[:, np.newaxis], brought.shape)
+    lines = filtered(lines, transpose=True)
+    lines = lines.reshape(plain.backward.shape_input + (num_frame,))
+    backprojected = plain._apply(plain.backward, lines)
+
+    result = blurred.backproject(observed)
+
+    assert result.shape == backprojected.shape
+    assert np.allclose(result, backprojected, rtol=1e-12, atol=0)
+    assert not np.allclose(result, plain.backproject(lines[:, :1, 0]), rtol=1e-3)
+
+    # the matrices which other codes are given
+    axes_scene = tuple(blurred.shape_scene)
+    axes_sensor = tuple(blurred.shape_sensor)
+    forward = _matrices.fold_forward(blurred, axes_scene, axes_sensor)
+    backward = _matrices.fold_backward(blurred, axes_scene, axes_sensor)
+
+    assert forward.nnz > 2 * sharp.forward.num_entries
+    _assert_allclose(
+        forward @ scene[..., 0].reshape(-1),
+        images[..., 0].reshape(-1),
+        rtol=1e-12,
+    )
+    _assert_allclose(
+        backward @ observed[..., 0].reshape(-1),
+        (result * blurred.scale_backproject)[..., 0].reshape(-1),
+        rtol=1e-12,
+    )
+
+    # the signal-to-noise ratio of every pixel of the scene alone, from the
+    # images of a scene for each ion and each pixel, in which it is alone
+    num_ion = dims_scene[0]
+    num_xy = math.prod(dims_scene[~1:])
+    alone = np.zeros((num_ion, dims_scene[1], num_xy, num_ion, num_xy))
+    for ion in range(num_ion):
+        for xy in range(num_xy):
+            alone[ion, :, xy, ion, xy] = scene[ion, ..., 0].reshape(-1, num_xy)[:, xy]
+    alone = alone.reshape(dims_scene + (num_ion * num_xy,))
+
+    brought = blurred.photons(alone)
+    signal = gain[..., np.newaxis, np.newaxis, np.newaxis] * brought
+    noise = (gain * vmr)[..., np.newaxis, np.newaxis, np.newaxis] * brought
+    noise = noise + variance_read[:, np.newaxis, ..., np.newaxis]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(brought > 0, np.square(signal) / noise, 0)
+    ratio = np.sqrt(ratio.sum((0, 1, 2, 3))).reshape((num_ion,) + dims_scene[~1:])
+
+    result = blurred.snr(scene[..., :1])[..., 0]
+
+    assert np.allclose(result, ratio, rtol=1e-10, atol=0)
+    assert not np.allclose(result, plain.snr(scene[..., :1])[..., 0], rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    argnames="shape",
+    argvalues=[(3, 4), (2, 2), (3,)],
+)
+def test_operators_blur_invalid(shape: tuple[int, ...]) -> None:
+    """
+    A blur without an axis of odd length for the offsets along each spatial
+    axis of the sensor has no pixel in its middle, and is refused.
+    """
+    operators = _instrument_optika()._operators()
+
+    with pytest.raises(ValueError, match="an axis of odd length for the offsets"):
+        dataclasses.replace(operators, kernel=np.ones(shape))
 
 
 def test_optika_num_channel() -> None:
@@ -3854,7 +4217,7 @@ def test_optika_operators_response_axis() -> None:
         dict(),
         dict(
             wavelength=[62.9, 63.1] * u.nm,
-            material=optika.sensors.materials.e2v_ccd97(),
+            material=_ccd97(diffusion=True),
         ),
     ],
     ids=["ideal sensor", "real sensor"],
@@ -4095,7 +4458,7 @@ def test_optika_operators_assigned(nested: bool) -> None:
         a.system.sensor,
         timedelta_exposure=10 * u.s,
         read_noise=7 * u.electron,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(),
     )
     if nested:
         a.system.sensor = sensor
@@ -4413,16 +4776,29 @@ def test_backproject_ions() -> None:
         _assert_close(result.outputs, expected)
 
 
-def _instrument_optika_ions() -> ctis.instruments.OptikaInstrument:
+def _instrument_optika_ions(
+    num_wavelength: int = 3,
+) -> ctis.instruments.OptikaInstrument:
     """
     An instrument on a linear system of :mod:`optika` with a scene of two
     spectral lines in the extreme ultraviolet, which overlap on its sensors,
-    and a sensor which responds to each of them in its own way.
+    and a sensor which responds to each of them in its own way, and blurs
+    each with its own kernel.
+
+    Parameters
+    ----------
+    num_wavelength
+        The number of wavelengths of each line.
+        The matrices take one variance-to-mean ratio and one blur of the
+        sensor for a line, so they give the images of the instrument and
+        the variance of their noise to within rounding only if the line has
+        one wavelength, and to within a tolerance otherwise.
     """
     return _instrument_optika(
         wavelength=[62.9, 63.1] * u.nm,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(diffusion=True),
         ions=[0, -4.6] * u.nm,
+        num_wavelength=num_wavelength,
     )
 
 
@@ -4496,20 +4872,31 @@ def test_optika_backproject_ions() -> None:
     _assert_close(result, separate.backproject(image).outputs / 2)
 
 
-def test_optika_operators_ions() -> None:
+@pytest.mark.parametrize("num_wavelength", [3, 1])
+def test_optika_operators_ions(num_wavelength: int) -> None:
     """
     The operators of a scene of several spectral lines take one
-    variance-to-mean ratio of the sensor for each line: their images and
-    their backprojections are those of the instrument, and their variance is
-    within the tolerance of its own, where one ratio for both lines would be
-    several percent off.
+    variance-to-mean ratio of the sensor for each line, and blur each line
+    with its own kernel: their images and their backprojections are those of
+    the instrument, and their variance is within the tolerance of its own,
+    where one ratio for both lines would be several percent off.
+
+    The images of a line of one wavelength, and their variance, are those of
+    the instrument to within rounding.
+    Those of a line of several are its own to within what one blur for the
+    line misplaces, which is far less than the tolerance in the extreme
+    ultraviolet.
     """
-    a = _instrument_optika_ions()
+    a = _instrument_optika_ions(num_wavelength=num_wavelength)
     operators = a._operators()
 
     assert operators is not None
     assert operators.vmr.shape[~0] == 2
     assert np.ptp(operators.vmr) > 0.05 * operators.vmr.mean()
+    assert operators.kernel.shape[~2] == 2
+    assert np.ptp(operators.kernel, axis=~2).max() > 0
+
+    rtol = 1e-10 if num_wavelength == 1 else 1e-6
 
     shape_scene = operators.shape_scene
     shape_images = operators.shape_images
@@ -4537,13 +4924,17 @@ def test_optika_operators_ions() -> None:
     variance = variance[..., 0]
 
     assert images.sum() > 0
-    assert np.allclose(images, nominal, rtol=1e-10, atol=1e-10 * nominal.max())
+    assert np.allclose(images, nominal, rtol=rtol, atol=rtol * nominal.max())
 
     lit = nominal > 1e-3 * nominal.max()
     error = np.abs(variance[lit] / variance_expected[lit] - 1)
 
+    # a line of one wavelength has the ratio of that wavelength
     assert error.max() < a._tolerance_vmr
-    assert error.max() > 1e-6
+    if num_wavelength == 1:
+        assert error.max() < 1e-10
+    else:
+        assert error.max() > 1e-6
 
     expected = a.backproject(
         image=na.ScalarArray(
@@ -4558,7 +4949,7 @@ def test_optika_operators_ions() -> None:
     result = (result * operators.scale_backproject)[..., 0]
 
     assert result.sum() > 0
-    assert np.allclose(result, expected, rtol=1e-10, atol=1e-10 * expected.max())
+    assert np.allclose(result, expected, rtol=rtol, atol=rtol * expected.max())
 
 
 # two ions on a grid of velocities, the second of which emits two spectral
@@ -4592,19 +4983,29 @@ instrument_tied = dataclasses.replace(
 )
 
 
-def _instrument_optika_tied() -> ctis.instruments.OptikaInstrument:
+def _instrument_optika_tied(
+    num_wavelength: int = 3,
+) -> ctis.instruments.OptikaInstrument:
     """
     An instrument on a linear system of :mod:`optika` with a scene of two
     ions in the extreme ultraviolet on a grid of velocities, the second of
     which emits two spectral lines, and a sensor which responds to each line
-    in its own way.
+    in its own way, and blurs each with its own kernel.
+
+    Parameters
+    ----------
+    num_wavelength
+        The number of velocities of each line, see
+        :func:`_instrument_optika_ions`.
     """
     a = _instrument_optika(
         wavelength=[62.9, 63.1] * u.nm,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(diffusion=True),
         ions=[0, -4.6, -2.0] * u.nm,
+        num_wavelength=num_wavelength,
     )
-    velocity_tied = na.linspace(-476, 476, axis="wavelength", num=4) * u.km / u.s
+    velocity_tied = na.linspace(-476, 476, axis="wavelength", num=num_wavelength + 1)
+    velocity_tied = velocity_tied * u.km / u.s
     return dataclasses.replace(
         a,
         coordinates_scene=na.DopplerPositionalVectorArray.from_velocity(
@@ -4906,20 +5307,29 @@ def test_optika_image_lines() -> None:
     )
 
 
-def test_optika_operators_lines() -> None:
+@pytest.mark.parametrize("num_wavelength", [3, 1])
+def test_optika_operators_lines(num_wavelength: int) -> None:
     """
     The operators of a scene whose ions emit lines of their own give the
     images and the backprojections of the methods of the instrument, with a
     variance-to-mean ratio of the sensor for each line, and blend the
     backprojections of the lines of an ion as the methods do.
+    They blur each line with its own kernel, and spread the images back
+    with the transpose of that of each line before the lines of an ion are
+    blended: to within rounding for lines of one velocity, and to within
+    what one blur for a line misplaces for lines of several.
     """
-    a = _instrument_optika_tied()
+    a = _instrument_optika_tied(num_wavelength=num_wavelength)
     operators = a._operators()
 
     assert operators is not None
     assert operators.shape_line == dict(line=3)
     assert operators.shape_scene["ion"] == 2
     assert operators.vmr.shape[~0] == 3
+    assert operators.kernel.shape[~2] == 3
+    assert np.ptp(operators.kernel, axis=~2).max() > 0
+
+    rtol = 1e-10 if num_wavelength == 1 else 1e-6
     assert np.allclose(a._blend.ndarray, operators.blend, rtol=1e-12)
     assert np.allclose(operators.blend, _blend_expected(_flux_lines(a)), rtol=1e-12)
 
@@ -4950,7 +5360,7 @@ def test_optika_operators_lines() -> None:
     variance = variance[..., 0]
 
     assert images.sum() > 0
-    assert np.allclose(images, nominal, rtol=1e-10, atol=1e-10 * nominal.max())
+    assert np.allclose(images, nominal, rtol=rtol, atol=rtol * nominal.max())
 
     lit = nominal > 1e-3 * nominal.max()
     error = np.abs(variance[lit] / variance_expected[lit] - 1)
@@ -4967,7 +5377,7 @@ def test_optika_operators_lines() -> None:
     result = (result * operators.scale_backproject_scene)[..., 0]
 
     assert result.sum() > 0
-    assert np.allclose(result, expected, rtol=1e-10, atol=1e-10 * expected.max())
+    assert np.allclose(result, expected, rtol=rtol, atol=rtol * expected.max())
 
 
 @pytest.mark.parametrize(
