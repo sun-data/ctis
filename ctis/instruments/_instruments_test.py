@@ -3526,8 +3526,9 @@ class TestOptikaInstrument(
         else:
             num_axis = len(operators.shape_channel) + len(operators.shape_line)
             assert kernel.ndim == num_axis + 2
-            assert kernel.shape[~1] > 1
-            assert kernel.shape[~1] == kernel.shape[~0]
+            assert kernel.shape[~1] * kernel.shape[~0] > 1
+            assert kernel.shape[~1] % 2 == 1
+            assert kernel.shape[~0] % 2 == 1
             assert np.all(kernel >= 0)
             assert np.allclose(kernel.sum((~1, ~0)), 1, rtol=1e-12, atol=0)
 
@@ -3864,6 +3865,93 @@ def test_optika_operators_blur_axis() -> None:
 
     assert a._operators() is None
     assert "the blur of its sensor has the axis 'time'" in a._operators_reason()
+
+
+@pytest.mark.parametrize(
+    argnames="axis",
+    argvalues=[0, 1],
+    ids=["one column", "one row"],
+)
+def test_optika_operators_blur_single(axis: int) -> None:
+    """
+    A sensor with a single pixel along one of its axes loses what its blur
+    spreads past the two edges there, and :mod:`optika` does not take the
+    one pixel which the instrument exposes to be lit like neighbors which
+    it does not have: its signal for a photon is what stays in it.
+    The operators blur such a sensor along its other axis alone, so that
+    the loss is counted once, and their images are those of the instrument.
+    """
+    a = _instrument_optika(
+        wavelength=[62.9, 63.1] * u.nm,
+        material=_ccd97(diffusion=True),
+        num_wavelength=1,
+    )
+    num_pixel = [32, 32]
+    num_pixel[axis] = 1
+    sensor = dataclasses.replace(
+        a.system.sensor,
+        num_pixel=na.Cartesian2dVectorArray(*num_pixel),
+    )
+    b = dataclasses.replace(a, system=dataclasses.replace(a.system, sensor=sensor))
+
+    kernel = a._operators().kernel
+    kernel_single = b._operators().kernel
+
+    # the middle of the kernel of the whole sensor along that axis, which
+    # holds less than the whole signal, divided by its sum
+    index = [slice(None)] * kernel.ndim
+    index[kernel.ndim - 2 + axis] = slice(
+        kernel.shape[~1] // 2, kernel.shape[~1] // 2 + 1
+    )
+    middle = kernel[tuple(index)]
+
+    assert kernel_single.shape == middle.shape
+    assert middle.sum() < 0.9
+    assert np.allclose(kernel_single, middle / middle.sum(), rtol=1e-12, atol=0)
+
+    TestOptikaInstrument().test__operators(b)
+
+
+def test_optika_operators_blur_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    An instrument whose sensor responds differently from pixel to pixel,
+    here one which the light reaches at an angle for each pixel, provides no
+    operators, and does not ask the sensor for its blur before it finds that
+    out: the blur of such a sensor is a kernel for each of its pixels, which
+    takes far more memory than anything else the instrument asks for.
+    """
+    a = _instrument_optika(material=_ccd97(diffusion=True), num_wavelength=1)
+    sensor = a.system.sensor
+
+    assert a._operators() is not None
+
+    calls = []
+    kernel = type(sensor).kernel
+
+    def counted(self: object, *args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return kernel(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(sensor), "kernel", counted)
+
+    # the blur is asked for, once, if the sensor responds the same everywhere
+    b = dataclasses.replace(a, system=dataclasses.replace(a.system, direction=0.9))
+
+    assert b._operators() is not None
+    assert len(calls) == 1
+
+    axis_x, axis_y = a.axis_sensor_xy
+    shape_sensor = a._operators().shape_sensor
+    direction = na.linspace(0.9, 1, axis=axis_x, num=shape_sensor[axis_x])
+    direction = direction * na.linspace(0.9, 1, axis=axis_y, num=shape_sensor[axis_y])
+    c = dataclasses.replace(
+        a,
+        system=dataclasses.replace(a.system, direction=direction),
+    )
+
+    assert c._operators() is None
+    assert "differently from pixel to pixel" in c._operators_reason()
+    assert len(calls) == 1
 
 
 def test_optika_operators_blur_assigned() -> None:

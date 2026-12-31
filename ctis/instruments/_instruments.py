@@ -4040,6 +4040,12 @@ class OptikaInstrument(
         Where it ends up, the blur of the sensor, is asked of the sensor as
         well: the kernel of each wavelength, which is divided by its sum,
         since the signal of a photon is already in the factor of its voxel.
+        Along an axis which the sensor has a single pixel along, the one
+        pixel has no neighbors to be lit like, and its signal is what stays
+        in it, so the kernel keeps that pixel alone along that axis.
+        The kernel is asked only once the sensor is known to respond the
+        same in every pixel, since that of a sensor which does not is a
+        kernel for each of its pixels.
         The operators blur each spectral line with one kernel, the mean of
         those of its wavelengths, which is why an instrument whose kernel
         strays further than :attr:`_tolerance_kernel` from that mean within
@@ -4200,23 +4206,11 @@ class OptikaInstrument(
             integrate=True,
         ).outputs
 
-        # the blur of the sensor at each wavelength: the share of the signal
-        # of a photon which is measured in the pixel at each offset from the
-        # one which absorbs it
-        axis_kernel = self._axis_kernel
-        kernel = sensor.kernel(
-            wavelength=inputs.wavelength.cell_centers(axis_wavelength),
-            axis_x=axis_kernel[0],
-            axis_y=axis_kernel[1],
-            direction=direction,
-        ).outputs
-        kernel = kernel / kernel.sum(axis_kernel)
-
         # a sensor which responds differently from pixel to pixel is left to
         # the named arrays as well, since the one pixel then stands for no
         # other
-        shape_exposed = na.shape_broadcasted(gain, vmr, absorbed, kernel)
-        if any(shape_exposed.get(ax, 1) != 1 for ax in axis_pixel):
+        shape_exposed = na.shape_broadcasted(gain, vmr, absorbed)
+        if any(shape_exposed[ax] != 1 for ax in axis_pixel):
             return "its sensor responds differently from pixel to pixel"
 
         # the axes of the one pixel are dropped, since they can be named like
@@ -4226,7 +4220,30 @@ class OptikaInstrument(
         gain = gain[index_pixel]
         vmr = vmr[index_pixel]
         absorbed = absorbed[index_pixel]
-        kernel = kernel[index_pixel]
+
+        # the blur of the sensor at each wavelength: the share of the signal
+        # of a photon which is measured in the pixel at each offset from the
+        # one which absorbs it.
+        # It is asked only of a sensor which responds the same in every
+        # pixel, since that of any other is a kernel for each pixel
+        axis_kernel = self._axis_kernel
+        kernel = sensor.kernel(
+            wavelength=inputs.wavelength.cell_centers(axis_wavelength),
+            axis_x=axis_kernel[0],
+            axis_y=axis_kernel[1],
+            direction=direction,
+        ).outputs
+
+        # along an axis which the sensor has a single pixel along, the one
+        # pixel was not taken to be lit like its neighbors, of which it has
+        # none: its signal lacks what the blur spreads past those two edges,
+        # which no pixel measures, so only the share which stays is kept
+        for axis_offset, axis in zip(axis_kernel, axis_pixel):
+            if shape_sensor[axis] == 1:
+                middle = kernel.shape[axis_offset] // 2
+                kernel = kernel[{axis_offset: slice(middle, middle + 1)}]
+
+        kernel = kernel / kernel.sum(axis_kernel)
 
         # the volume of the voxel of the scene which each voxel of a line
         # comes from
