@@ -4,6 +4,7 @@ import pathlib
 import dataclasses
 import pytest
 import numpy as np
+import scipy.ndimage
 import h5py
 import astropy.units as u
 import named_arrays as na
@@ -125,6 +126,57 @@ def test_transposed() -> None:
         _matrices.transposed(a, shape=shape, axes=tuple(shape)),
         a,
     )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_spread(dtype: type) -> None:
+    """
+    The blur of a sensor as a matrix has a column for each pixel which holds
+    something: what a sensor that holds one unit in that pixel alone
+    measures in every pixel, which is its kernel around that pixel, less
+    what falls past the edges of the sensor.
+    The other pixels have empty columns.
+
+    The kernel here is not symmetric, reaches further along one axis of the
+    sensor than along the other, and sends nothing to one of its offsets.
+    """
+    rng = np.random.default_rng(0)
+    shape_sensor = (4, 6)
+    num_pixel = shape_sensor[0] * shape_sensor[1]
+
+    kernel = rng.uniform(0, 1, size=(3, 5))
+    kernel[0, 0] = 0
+
+    # every pixel but a few, among them a corner and its neighbor
+    pixels = np.setdiff1d(np.arange(num_pixel), [0, 1, 10])
+
+    result = _matrices._spread(kernel, shape_sensor, pixels, np.dtype(dtype))
+
+    expected = np.zeros((num_pixel, num_pixel))
+    for pixel in pixels:
+        alone = np.zeros(num_pixel)
+        alone[pixel] = 1
+        measured = scipy.ndimage.convolve(
+            alone.reshape(shape_sensor),
+            kernel,
+            mode="constant",
+            cval=0,
+        )
+        expected[:, pixel] = measured.reshape(-1)
+
+    assert result.shape == (num_pixel, num_pixel)
+    assert result.dtype == dtype
+    assert result.nnz == np.count_nonzero(expected)
+    assert np.allclose(result.toarray(), expected, rtol=1e-6, atol=0)
+    assert not np.allclose(result.toarray(), expected.T, rtol=1e-3, atol=0)
+
+    # what is spread past the edges is lost, and the rest is kept
+    inside = np.zeros(shape_sensor, dtype=bool)
+    inside[1:-1, 2:-2] = True
+    total = result.sum(axis=0)
+    assert np.allclose(total[inside.reshape(-1)], kernel.sum(), rtol=1e-6)
+    assert np.all(total[[0, 1, 10]] == 0)
+    assert total[num_pixel - 1] < 0.9 * kernel.sum()
 
 
 def test_save_channel(tmp_path: pathlib.Path) -> None:

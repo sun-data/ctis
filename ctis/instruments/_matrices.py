@@ -19,6 +19,8 @@ from ._operators import Operators
 
 __all__ = [
     "InstrumentMatrices",
+    "blur_backward",
+    "blur_forward",
     "fold_backward",
     "fold_forward",
     "package_version",
@@ -169,6 +171,178 @@ def transposed(
     return np.transpose(a, [order.index(ax) for ax in axes]).copy()
 
 
+def _spread(
+    kernel: np.ndarray,
+    shape_sensor: tuple[int, int],
+    pixels: np.ndarray,
+    dtype: np.dtype,
+) -> scipy.sparse.csr_array:
+    """
+    The blur of a sensor as a matrix, which takes what each of some pixels
+    holds to what every pixel measures of it.
+
+    Its columns are the pixels of the sensor which hold something, and its
+    rows are the pixels which measure it: an entry is the share of what the
+    pixel of its column holds which is measured in the pixel of its row.
+    What is spread past the edge of the sensor has no entry.
+
+    Parameters
+    ----------
+    kernel
+        The share of what a pixel holds which goes to the pixel at each
+        offset from it, an array with one axis for the offsets along each
+        spatial axis of the sensor, each of odd length, with no offset in
+        the middle.
+    shape_sensor
+        The number of pixels along each spatial axis of the sensor, the last
+        of which varies fastest along the pixels.
+    pixels
+        The pixels which hold something, as flat indices into the sensor.
+        The others have empty columns.
+    dtype
+        The precision of the entries.
+    """
+    num_x, num_y = shape_sensor
+    num_pixel = num_x * num_y
+
+    i, j = np.indices(kernel.shape)
+    dx = (i - kernel.shape[0] // 2).reshape(-1)
+    dy = (j - kernel.shape[1] // 2).reshape(-1)
+    share = kernel.reshape(-1)
+
+    # the pixel at each offset from each of the pixels, if the sensor has one
+    x, y = np.divmod(pixels[:, np.newaxis], num_y)
+    x = x + dx
+    y = y + dy
+    kept = (0 <= x) & (x < num_x) & (0 <= y) & (y < num_y) & (share != 0)
+
+    rows = (x * num_y + y)[kept]
+    columns = np.broadcast_to(pixels[:, np.newaxis], kept.shape)[kept]
+    data = np.broadcast_to(share, kept.shape)[kept].astype(dtype)
+
+    return scipy.sparse.csr_array(
+        (data, (rows, columns)),
+        shape=(num_pixel, num_pixel),
+    )
+
+
+def _kernels(operators: Operators) -> np.ndarray:
+    """
+    The blur of the sensor of an instrument for each channel and each
+    spectral line: its :attr:`~ctis.instruments._operators.Operators.kernel`
+    with one axis for the channels, one for the lines and one for the
+    offsets along each spatial axis of the sensor.
+
+    Parameters
+    ----------
+    operators
+        The operators of the instrument, whose sensor blurs its images.
+    """
+    kernel = operators.kernel
+    shape_offsets = kernel.shape[~1:]
+    dims_channel = tuple(operators.shape_channel.values())
+    dims_line = tuple(operators.shape_line.values())
+    kernel = np.broadcast_to(kernel, dims_channel + dims_line + shape_offsets)
+    return kernel.reshape((operators.num_channel, operators.num_line) + shape_offsets)
+
+
+def blur_forward(operators: Operators) -> scipy.sparse.csr_array:
+    """
+    The matrix of the forward model of the operators of an instrument whose
+    sensor blurs its images, with the blur folded into its entries.
+
+    Its rows are those of the matrix of the operators, the pixels of each
+    channel and each spectral line, and each is the sum of the rows of the
+    pixels around it, each times the share which the sensor spreads from
+    there, see :attr:`~ctis.instruments._operators.Operators.kernel`.
+    A voxel therefore has an entry for every pixel which the blur spreads
+    its light into, which is why this matrix has many times the entries of
+    that of the operators: about as many times as the kernel has pixels,
+    less where the pixels which a voxel lands on are neighbors.
+
+    Parameters
+    ----------
+    operators
+        The operators of the instrument, whose sensor blurs its images.
+    """
+    forward = operators.forward
+    matrix = scipy.sparse.csr_array(
+        (forward.data, forward.indices, forward.indptr),
+        shape=forward.shape_matrix,
+    )
+
+    kernels = _kernels(operators)
+    shape_sensor = tuple(operators.shape_sensor.values())
+    num_line = operators.num_line
+    num_pixel = math.prod(shape_sensor)
+
+    # the pixels of one channel and one line at a time, which are blurred
+    # with one kernel
+    blocks = []
+    for block in range(operators.num_channel * num_line):
+        rows = matrix[block * num_pixel : (block + 1) * num_pixel]
+        spread = _spread(
+            kernel=kernels[block // num_line, block % num_line],
+            shape_sensor=shape_sensor,
+            pixels=np.flatnonzero(np.diff(rows.indptr)),
+            dtype=matrix.dtype,
+        )
+        blocks.append(spread @ rows)
+
+    return scipy.sparse.vstack(blocks, format="csr")
+
+
+def blur_backward(operators: Operators) -> scipy.sparse.csr_array:
+    """
+    The matrix of the backprojection of the operators of an instrument whose
+    sensor blurs its images, with the transpose of the blur folded into its
+    entries.
+
+    Its columns are those of the matrix of the operators, the pixels of each
+    channel and each spectral line, and each takes from a pixel what the
+    backprojection of the operators takes from it once the transpose of the
+    blur has spread it back over the pixels around it, see
+    :attr:`~ctis.instruments._operators.Operators.kernel`.
+    It has many times the entries of the matrix of the operators, as
+    :func:`blur_forward` has.
+
+    Parameters
+    ----------
+    operators
+        The operators of the instrument, whose sensor blurs its images.
+    """
+    backward = operators.backward
+    matrix = scipy.sparse.csr_array(
+        (backward.data, backward.indices, backward.indptr),
+        shape=backward.shape_matrix,
+    )
+
+    kernels = _kernels(operators)
+    shape_sensor = tuple(operators.shape_sensor.values())
+    num_line = operators.num_line
+    num_pixel = math.prod(shape_sensor)
+
+    # the pixels which the backprojection takes something from
+    taken = np.zeros(matrix.shape[1], dtype=bool)
+    taken[matrix.indices] = True
+
+    # the transpose of the blur of the pixels of each channel and each line,
+    # which takes what a pixel holds to the pixels it could have come from
+    blocks = []
+    for block in range(operators.num_channel * num_line):
+        spread = _spread(
+            kernel=kernels[block // num_line, block % num_line],
+            shape_sensor=shape_sensor,
+            pixels=np.flatnonzero(taken[block * num_pixel : (block + 1) * num_pixel]),
+            dtype=matrix.dtype,
+        )
+        blocks.append(spread.T)
+
+    result = matrix @ scipy.sparse.block_diag(blocks, format="csr")
+
+    return scipy.sparse.csr_array(result)
+
+
 def fold_forward(
     operators: Operators,
     axes_scene: tuple[str, ...],
@@ -184,6 +358,9 @@ def fold_forward(
     have a gain of its own.
     This one takes one scene, which the channels share, and sums the lines
     into the signal, each with its gain.
+    If the sensor blurs its images, the blur of each line is folded into
+    the entries as well, see :func:`blur_forward`, before the pixels which
+    the instrument does not model are left out.
     It has no entries for the pixels which the instrument does not model.
 
     Parameters
@@ -198,6 +375,8 @@ def fold_forward(
         the result, after those of the channels.
     """
     matrix = operators.forward
+    if operators.kernel is not None:
+        matrix = blur_forward(operators)
 
     dims_channel = tuple(operators.shape_channel.values())
     dims_line = tuple(operators.shape_line.values())
@@ -257,6 +436,9 @@ def fold_backward(
     The matrix of the operators takes the images for each spectral line,
     which are the same for every line.
     This one takes them once.
+    If the sensor blurs its images, the transpose of the blur of each line
+    is folded into the entries as well, see :func:`blur_backward`, after
+    the pixels which the instrument does not model are left out.
     It takes nothing from the pixels which the instrument does not model.
 
     Parameters
@@ -271,6 +453,8 @@ def fold_backward(
         of the result, after those of the channels.
     """
     matrix = operators.backward
+    if operators.kernel is not None:
+        matrix = blur_backward(operators)
 
     dims_channel = tuple(operators.shape_channel.values())
     dims_scene = tuple(operators.shape_scene.values())
@@ -589,6 +773,16 @@ class InstrumentMatrices:
     exact transpose, :math:`A^T`, which gradient methods need, and which is
     ``forward.T``.
     It takes nothing from the pixels which the instrument does not model.
+
+    If the sensor of the instrument blurs its images, as one whose charge
+    diffuses into the pixels around the one which absorbs a photon does,
+    both matrices hold the blur: :math:`A x` is the blurred signal, and
+    :math:`B` first spreads the signal of every pixel back over the pixels
+    which its charge could have come from.
+    The inverters of :mod:`ctis` apply the blur beside their matrices
+    instead, since a voxel has an entry here for every pixel which the blur
+    spreads its light into: these matrices have several times the entries of
+    those, and up to as many times as the kernel of the blur has pixels.
 
     Every array is flattened in row-major order, the last axis varying
     fastest: a scene from the axes of :attr:`shape_scene`, the images from

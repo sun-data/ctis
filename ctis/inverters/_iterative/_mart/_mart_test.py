@@ -13,6 +13,7 @@ import optika
 import ctis
 from ctis.instruments._operators import Operators
 from ctis.instruments._instruments_test import (
+    _ccd97,
     _count_checks,
     _instrument_optika,
     _instrument_optika_ions,
@@ -1220,10 +1221,24 @@ def test_dtype_fallback(
     assert reason in str(info.value)
 
 
-def _assert_close(a: na.AbstractScalar, b: na.AbstractScalar) -> None:
+def _assert_close(
+    a: na.AbstractScalar,
+    b: na.AbstractScalar,
+    rtol: float = 1e-10,
+) -> None:
     """
     Assert that two arrays have the same axes, the same unit, and the same
     values to within the rounding of their arithmetic.
+
+    Parameters
+    ----------
+    a
+        The first array.
+    b
+        The second array.
+    rtol
+        How far a value can be from the other, as a fraction of it, or of
+        the largest of the second array.
     """
     assert a.shape == b.shape
     a = a.ndarray_aligned(b.axes)
@@ -1232,8 +1247,8 @@ def _assert_close(a: na.AbstractScalar, b: na.AbstractScalar) -> None:
     assert np.allclose(
         a.value,
         b.value,
-        rtol=1e-10,
-        atol=1e-10 * np.nanmax(np.abs(b.value)),
+        rtol=rtol,
+        atol=rtol * np.nanmax(np.abs(b.value)),
         equal_nan=True,
     )
 
@@ -1618,11 +1633,21 @@ def _guess_optika(
             ),
             False,
         ),
+        (
+            dict(
+                material=_ccd97(diffusion=True),
+                ions=[0, 60] * u.nm,
+                vignetted=True,
+                num_wavelength=1,
+            ),
+            False,
+        ),
     ],
     ids=[
         "vignetted, without a guess",
         "plain, with a guess",
         "scene named like the pixels",
+        "two ions, sensor which blurs",
     ],
 )
 def test__call__optika(kwargs: dict, guessed: bool) -> None:
@@ -1630,9 +1655,10 @@ def test__call__optika(kwargs: dict, guessed: bool) -> None:
     An instrument on a linear system of :mod:`optika` is inverted on its
     matrices, with the result of the iteration on its methods: with
     vignetting and a field stop, from the first guess of the inverter,
-    without them, from a guess, and with a scene on the grid of another
+    without them, from a guess, with a scene on the grid of another
     instrument, whose spatial axes are named like the pixels of the sensor
-    and whose cells differ in size.
+    and whose cells differ in size, and with a sensor which blurs each of
+    two spectral lines with its own kernel, beside the matrices.
 
     Without vignetting, the first guess of the inverter fills the sensor
     evenly, and the correlation of even images with anything is rounding
@@ -1667,7 +1693,7 @@ def test__call__optika(kwargs: dict, guessed: bool) -> None:
         (dict(), None, False),
         (
             dict(
-                material=optika.sensors.materials.e2v_ccd97(),
+                material=_ccd97(),
                 ions=[0, 60] * u.nm,
             ),
             unit_radiance,
@@ -1817,13 +1843,14 @@ def test__call__optika_guess_unsupported(
 def test__call__optika_line() -> None:
     """
     Across one spectral line, where the operators take one variance-to-mean
-    ratio for the sensor, the solution after a given number of iterations is
-    that of the iteration on the methods of the instrument, and the merit is
-    within the tolerance of its own.
+    ratio and one blur for the sensor, the solution after a given number of
+    iterations is that of the iteration on the methods of the instrument, to
+    within what one blur for the line misplaces, and the merit is within
+    the tolerance of its own.
     """
     instrument_line = _instrument_optika(
         wavelength=[62.9, 63.1] * u.nm,
-        material=optika.sensors.materials.e2v_ccd97(),
+        material=_ccd97(diffusion=True),
     )
     a = ctis.inverters.MartInverter(
         instrument=instrument_line,
@@ -1841,7 +1868,7 @@ def test__call__optika_line() -> None:
         expected = _reference(a, images_line)
 
     assert result.num_iteration == expected.num_iteration == 4
-    _assert_close(result.solution.outputs, expected.solution.outputs)
+    _assert_close(result.solution.outputs, expected.solution.outputs, rtol=1e-5)
 
     ratio = result.mean_chi_squared / expected.mean_chi_squared
     error = np.abs(na.value(ratio).ndarray - 1)
@@ -2049,7 +2076,8 @@ def test__call__lines_of_ions(kind: str) -> None:
     lines.
     On a sensor whose variance-to-mean ratio changes across a line, which
     the matrices take one ratio for, the merit is within the tolerance of
-    that ratio, and the solution, which does not depend on it, is the same.
+    that ratio, and the solution, which does not depend on it, is the same
+    to within what one blur of the sensor for each line misplaces.
     """
     if kind == "ideal":
         instrument_kind = _instrument_tied()
@@ -2080,7 +2108,7 @@ def test__call__lines_of_ions(kind: str) -> None:
         return
 
     assert result.num_iteration == expected.num_iteration == 6
-    _assert_close(result.solution.outputs, expected.solution.outputs)
+    _assert_close(result.solution.outputs, expected.solution.outputs, rtol=1e-5)
 
     ratio = result.mean_chi_squared / expected.mean_chi_squared
     error = np.abs(na.value(ratio).ndarray - 1)
@@ -2129,8 +2157,8 @@ def test__call__optika_lines() -> None:
     its own way, is reconstructed on the matrices of an instrument on a
     linear system of :mod:`optika`: the solution after a given number of
     iterations is that of the iteration on the methods of the instrument,
-    it has the axis of the lines, and the merit is within the tolerance of
-    its own.
+    to within what one blur of the sensor for each line misplaces, it has
+    the axis of the lines, and the merit is within the tolerance of its own.
     """
     instrument_ions = _instrument_optika_ions()
     a = ctis.inverters.MartInverter(
@@ -2150,7 +2178,7 @@ def test__call__optika_lines() -> None:
 
     assert result.solution.outputs.shape["ion"] == 2
     assert result.num_iteration == expected.num_iteration == 4
-    _assert_close(result.solution.outputs, expected.solution.outputs)
+    _assert_close(result.solution.outputs, expected.solution.outputs, rtol=1e-5)
 
     ratio = result.mean_chi_squared / expected.mean_chi_squared
     error = np.abs(na.value(ratio).ndarray - 1)

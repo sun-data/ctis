@@ -542,6 +542,85 @@ def _combine(
 
 
 @numba.njit(cache=True, parallel=True)
+def _blur(
+    values: np.ndarray,
+    kernel: np.ndarray,
+    num_y: int,
+    transpose: bool,
+    result: np.ndarray,
+) -> None:
+    """
+    Spread what every pixel of a sensor holds over the pixels around it, as
+    the sensor does, or apply the transpose of that.
+
+    The blur gives a pixel what each pixel around it sends there: a sum over
+    the offsets of the kernel, of the share for that offset times what the
+    pixel that far behind holds.
+    Its transpose takes the same shares from the pixels ahead instead.
+    What is spread past the edge of the sensor is lost, and nothing comes in
+    from beyond it.
+
+    This is one pass over the pixels, shared between the threads, in which
+    every pixel sums its neighbors in the same order, in double precision,
+    so it repeats exactly.
+
+    Parameters
+    ----------
+    values
+        What every pixel holds, an array with an axis for the channels, one
+        for the spectral lines, one for the pixels and one for the frames.
+        It can have a single line, which is then blurred with the kernel of
+        each line of `result`.
+    kernel
+        The share of what a pixel holds which goes to the pixel at each
+        offset from it, an array with an axis for the channels, one for the
+        lines and one for the offsets along each spatial axis of the sensor,
+        which are of odd length, with no offset in the middle.
+    num_y
+        The number of pixels along the second spatial axis of the sensor,
+        which varies fastest along the pixels.
+    transpose
+        Whether to apply the transpose of the blur.
+    result
+        An array with an axis for the channels, one for the lines, one for
+        the pixels and one for the frames, which is overwritten.
+    """
+    num_channel, num_line, num_pixel, num_frame = result.shape
+    num_source = values.shape[1]
+    num_x = num_pixel // num_y
+    num_i, num_j = kernel.shape[2:]
+    half_i = num_i // 2
+    half_j = num_j // 2
+
+    for k in numba.prange(num_channel * num_line * num_x):
+        c = k // (num_line * num_x)
+        line = (k // num_x) % num_line
+        x = k % num_x
+        source = line if num_source > 1 else 0
+
+        total = np.zeros((num_y, num_frame))
+
+        for i in range(num_i):
+            dx = half_i - i if transpose else i - half_i
+            x_source = x - dx
+            if x_source < 0 or x_source >= num_x:
+                continue
+            for j in range(num_j):
+                share = kernel[c, line, i, j]
+                if share == 0:
+                    continue
+                dy = half_j - j if transpose else j - half_j
+                for y in range(max(0, dy), min(num_y, num_y + dy)):
+                    n = x_source * num_y + y - dy
+                    for f in range(num_frame):
+                        total[y, f] += share * values[c, source, n, f]
+
+        for y in range(num_y):
+            for f in range(num_frame):
+                result[c, line, x * num_y + y, f] = total[y, f]
+
+
+@numba.njit(cache=True, parallel=True)
 def _snr_squared(
     indptr: np.ndarray,
     indices: np.ndarray,
@@ -551,6 +630,8 @@ def _snr_squared(
     gain_variance: np.ndarray,
     variance_read: np.ndarray,
     where: np.ndarray,
+    kernel: np.ndarray,
+    num_y: int,
     result: np.ndarray,
 ) -> None:
     """
@@ -563,7 +644,11 @@ def _snr_squared(
     that pixel of the scene gives the pixel of the sensor when the rest of
     the scene is dark, and the square of that signal over the variance of
     its noise is what the pixel of the sensor adds to the ratio.
-    A pixel of the sensor which the instrument does not model adds nothing.
+    A sensor which blurs its images measures, in each pixel, a share of the
+    rows of the pixels around it, see :func:`_blur`.
+    A pixel of the sensor which the instrument does not model adds nothing,
+    though what the scene brings to it is still spread into the pixels
+    around it.
 
     This is one pass over the entries of the matrix, with the channels
     shared between the threads, and every sum accumulated in double
@@ -593,42 +678,72 @@ def _snr_squared(
         The variance of the read noise, for each channel and each pixel.
     where
         Whether the instrument models each pixel, for each channel.
+    kernel
+        The blur of the sensor, as :func:`_blur` takes it: a single share of
+        one for a sensor which does not blur.
+    num_y
+        The number of pixels along the second spatial axis of the sensor,
+        which varies fastest along the pixels.
     result
         An array with an axis for the channels, one for the lines, one for
         the pixels of the scene and one for the frames, which is added to.
     """
     num_channel, num_line, num_xy, num_frame = result.shape
     num_pixel = variance_read.shape[1]
+    num_x = num_pixel // num_y
+    num_i, num_j = kernel.shape[2:]
+    half_i = num_i // 2
+    half_j = num_j // 2
 
     for c in numba.prange(num_channel):
 
         # what each pixel of the scene brings to one pixel of the sensor,
-        # the pixels of the scene which bring something to it, and the row
-        # of the matrix which each pixel of the scene was last met in
+        # the pixels of the scene which bring something to it, and the pixel
+        # of the sensor, of one line, which each pixel of the scene was last
+        # met in
         alone = np.empty((num_xy, num_frame))
         met = np.empty(num_xy, dtype=np.int64)
-        row_last = np.full(num_xy, -1)
+        seen_last = np.full(num_xy, -1)
 
         for line in range(num_line):
             for n in range(num_pixel):
                 if not where[c, n]:
                     continue
 
-                row = (c * num_line + line) * num_pixel + n
+                seen = line * num_pixel + n
+                x = n // num_y
+                y = n % num_y
 
+                # the rows of the pixels which the sensor spreads into this
+                # one, each times the share which it spreads here
                 num_met = 0
-                for k in range(indptr[row], indptr[row + 1]):
-                    voxel = indices[k]
-                    xy = voxel % num_xy
-                    if row_last[xy] != row:
-                        row_last[xy] = row
-                        met[num_met] = xy
-                        num_met += 1
-                        for f in range(num_frame):
-                            alone[xy, f] = 0.0
-                    weight = data[k]
-                    for f in range(num_frame):
-                        alone[xy, f] += weight * leaving[voxel, f]
+                for i in range(num_i):
+                    x_source = x - (i - half_i)
+                    if x_source < 0 or x_source >= num_x:
+                        continue
+                    for j in range(num_j):
+                        y_source = y - (j - half_j)
+                        if y_source < 0 or y_source >= num_y:
+                            continue
+                        share = kernel[c, line, i, j]
+                        if share == 0:
+                            continue
+
+                        row = (c * num_line + line) * num_pixel
+                        row = row + x_source * num_y + y_source
+
+                        for k in range(indptr[row], indptr[row + 1]):
+                            voxel = indices[k]
+                            xy = voxel % num_xy
+                            if seen_last[xy] != seen:
+                                seen_last[xy] = seen
+                                met[num_met] = xy
+                                num_met += 1
+                                for f in range(num_frame):
+                                    alone[xy, f] = 0.0
+                            weight = share * data[k]
+                            for f in range(num_frame):
+                                alone[xy, f] += weight * leaving[voxel, f]
 
                 for m in range(num_met):
                     xy = met[m]
@@ -683,6 +798,15 @@ class Operators:
     their entries for those pixels were removed.
     The matrices keep those entries, so that the pixels can change without
     assembling them again.
+
+    If the sensor blurs its images, as one whose charge diffuses into the
+    pixels around the one which a photon is absorbed in does, see
+    :attr:`kernel`, the blur is applied beside the matrices, and not in
+    them: what :attr:`forward` brings to the pixels from each line is
+    blurred before the lines are summed into the images, and the
+    backprojection starts with the transpose of the blur.
+    Folding the blur into the matrices would multiply their entries by
+    about the number of pixels of the kernel.
 
     The matrices, the factors around them and the arrays they act on are all
     in one precision, :attr:`dtype`.
@@ -848,6 +972,35 @@ class Operators:
     into photons are applied.
     """
 
+    kernel: None | np.ndarray = None
+    """
+    The blur of the sensor: the share of what :attr:`forward` brings to a
+    pixel which is measured in the pixel at each offset from it, for each
+    channel and each spectral line, or :obj:`None` if the sensor does not
+    blur its images.
+
+    It is an array with the axes of the channels, followed by that of the
+    lines if the scene has several, each of length one if the blur does not
+    vary along it, and then one axis for the offsets along each of the two
+    spatial axes of the sensor, which are of odd length, with no offset in
+    the middle.
+    The shares of a pixel sum to one: the signal for each unit of what
+    :attr:`forward` brings to a pixel is :attr:`gain`, which the blur
+    spreads without changing its total.
+
+    The images are what :attr:`forward` brings to every pixel from each
+    line, blurred, and the variance of their shot noise is blurred the same
+    way, so the noise of a pixel is that of the signal measured there.
+    :meth:`backproject` starts with the transpose of the blur.
+    What is spread past the edge of the sensor is lost, and nothing comes in
+    from beyond it.
+
+    The pixels which the instrument does not model, :attr:`where`, are left
+    out after the blur, and before its transpose: they have no signal of
+    their own, but what the scene brings to them is still spread into the
+    pixels around them, as it is on the sensor.
+    """
+
     unit_energy: ClassVar[u.UnitBase] = u.erg / u.photon
     """The unit of :attr:`energy`."""
 
@@ -891,6 +1044,13 @@ class Operators:
 
     _scale_backproject_scene: np.ndarray = dataclasses.field(init=False, repr=False)
     """:attr:`scale_backproject_scene`, computed once."""
+
+    _kernel: None | np.ndarray = dataclasses.field(init=False, repr=False)
+    """
+    :attr:`kernel` for each channel and each line, in double precision, as
+    the compiled code takes it, or :obj:`None` if the sensor does not blur
+    its images.
+    """
 
     def __post_init__(self) -> None:
 
@@ -960,6 +1120,21 @@ class Operators:
 
         self._variance_read = variance_read
         self._where = where
+
+        # the blur of each line, as the array which the compiled code takes
+        kernel = self.kernel
+        if kernel is not None:
+            shape_offsets = np.shape(kernel)[~1:]
+            if len(shape_offsets) != 2 or any(n % 2 != 1 for n in shape_offsets):
+                raise ValueError(
+                    f"`kernel` should end with an axis of odd length for the "
+                    f"offsets along each of the two spatial axes of the "
+                    f"sensor, but its shape is {np.shape(kernel)}."
+                )
+            kernel = np.broadcast_to(kernel, shape_lines + shape_offsets)
+            kernel = kernel.reshape((self.num_channel, self.num_line) + shape_offsets)
+            kernel = np.ascontiguousarray(kernel, dtype=np.float64)
+        self._kernel = kernel
 
     def _check_lines(self) -> None:
         """
@@ -1154,8 +1329,9 @@ class Operators:
     ) -> np.ndarray:
         """
         What :attr:`forward` brings to every pixel from each spectral line,
-        summed over wavelength, for the scene of each frame, which is zero in
-        every pixel that the instrument does not model.
+        summed over wavelength, for the scene of each frame, blurred as the
+        sensor blurs it, see :attr:`kernel`, which is zero in every pixel
+        that the instrument does not model.
 
         The result is a new array with an axis for the channels, one for the
         lines, one for the pixels and one for the frames, which the caller is
@@ -1177,10 +1353,46 @@ class Operators:
 
         result = result.reshape(self.num_channel, self.num_line, -1, scene.shape[~0])
 
+        # the sensor spreads what each line brings to a pixel over the pixels
+        # around it, those which the instrument does not model included
+        if self._kernel is not None:
+            result = self._blurred(result, transpose=False)
+
         # whatever the scene, not a number included
         if self.where is not None:
             where = self._where[:, np.newaxis, :, np.newaxis]
             np.copyto(result, 0, where=~where)
+
+        return result
+
+    def _blurred(self, values: np.ndarray, transpose: bool) -> np.ndarray:
+        """
+        What every pixel holds, blurred as the sensor blurs it, see
+        :attr:`kernel`, or the transpose of that blur: a new array with an
+        axis for the channels, one for the lines, one for the pixels and one
+        for the frames.
+
+        Parameters
+        ----------
+        values
+            What every pixel holds, an array with an axis for the channels,
+            one for the lines, one for the pixels and one for the frames.
+            It can have a single line, which is then blurred with the kernel
+            of every line.
+        transpose
+            Whether to apply the transpose of the blur.
+        """
+        num_pixel, num_frame = values.shape[~1:]
+        shape = (self.num_channel, self.num_line, num_pixel, num_frame)
+        result = np.empty(shape, dtype=self.dtype)
+
+        _blur(
+            values=values,
+            kernel=self._kernel,
+            num_y=tuple(self.shape_sensor.values())[~0],
+            transpose=transpose,
+            result=result,
+        )
 
         return result
 
@@ -1194,6 +1406,8 @@ class Operators:
         each frame, from each spectral line, summed over wavelength, without
         noise, which are zero in every pixel that the instrument does not
         model.
+        A sensor which blurs its images has blurred them, see
+        :attr:`kernel`.
 
         The photons of a line are summed over wavelength before those of a
         pixel are kept from being negative, so that the forward model is
@@ -1280,6 +1494,8 @@ class Operators:
         The lines of an ion which emits several are summed as if each landed
         on pixels of its own, as lines far enough apart to be told from one
         another do.
+        The images are those of a sensor which blurs them, if it does, see
+        :attr:`kernel`.
 
         The result is a new array with the axis of the ions, if the scene
         has several, the two spatial axes of a scene and an axis for the
@@ -1301,6 +1517,11 @@ class Operators:
         shape = (self.num_channel, self.num_line, math.prod(shape_xy), num_frame)
         result = np.zeros(shape)
 
+        # a sensor which does not blur measures all of a pixel where it lands
+        kernel = self._kernel
+        if kernel is None:
+            kernel = np.ones((self.num_channel, self.num_line, 1, 1))
+
         _snr_squared(
             indptr=self.forward.indptr,
             indices=self.forward.indices,
@@ -1310,6 +1531,8 @@ class Operators:
             gain_variance=self._gain_variance,
             variance_read=self._variance_read,
             where=self._where,
+            kernel=kernel,
+            num_y=tuple(self.shape_sensor.values())[~0],
             result=result,
         )
 
@@ -1350,6 +1573,11 @@ class Operators:
         The pixels which the instrument does not model are taken to hold
         nothing, whatever they hold, not a number included.
 
+        If the sensor blurs its images, see :attr:`kernel`, the images of
+        each line are first spread back with the transpose of its blur,
+        over the pixels which the signal of each pixel could have been
+        absorbed in.
+
         Parameters
         ----------
         images
@@ -1371,8 +1599,14 @@ class Operators:
         if self.where is not None:
             images = np.where(self._where.reshape(shape + (1,)), images, 0)
 
-        # the same images for every line
-        if shape != shape_input:
+        if self._kernel is not None:
+            # the images of each line, spread back with the transpose of
+            # its blur
+            images = images.reshape(self.num_channel, 1, -1, num_frame)
+            images = self._blurred(images, transpose=True)
+            images = images.reshape(shape_input + (num_frame,))
+        elif shape != shape_input:
+            # the same images for every line
             images = np.broadcast_to(images, shape_input + (num_frame,))
             images = np.ascontiguousarray(images)
 

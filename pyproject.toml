@@ -24,7 +24,8 @@ dependencies = [
     "h5py",
     # 2.12.1 is the first release to require a version of numpy it works with
     "named-arrays>=2.13.0,<3",
-    "optika>=2.1,<4",
+    # 4.0.0 is the first release whose sensors give the blur of their charge
+    "optika>=4,<5",
     # 3.8.0 is the first release with `regridding.RegridderBuilder`
     "regridding>=3.8,<4",
 ]
